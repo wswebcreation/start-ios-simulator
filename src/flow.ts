@@ -5,7 +5,7 @@ import { printAbout, printBanner } from "./banner.ts";
 import { readConfig, writeConfig } from "./config.ts";
 import { type Inspection, inspect } from "./ios/inspect.ts";
 import { unusedRuntimes, runtimeLabel, formatSize } from "./ios/maintain.ts";
-import { compareVersions, deleteRuntime, listRuntimeImages } from "./ios/runtimes.ts";
+import { compareVersions, deleteRuntime, keptDownload, listRuntimeImages } from "./ios/runtimes.ts";
 import { askedTarget, defaultTarget, namedTarget, planIos } from "./ios/setup.ts";
 import { type Simulator, bootSimulator, deleteSimulator, deleteUnavailableSimulators, eraseSimulator, findSimulator, label, matchesIos, openSimulatorApp, shutdownSimulator, simulatorUsage, waitForBoot } from "./ios/simulators.ts";
 import { blocking, runPlan, showPlan, type Step } from "./plan.ts";
@@ -408,15 +408,20 @@ async function prune(opts: Options, state: Inspection, deps: Deps): Promise<numb
   }
 
   let failed = false;
+  let restart = false;
   for (const item of picked) {
     const result = await busy(deps, `Removing ${item.name}...`, () => (item.value === "unavailable" ? deps.deleteUnavailableSimulators() : deps.deleteRuntime(item.value.slice("runtime:".length))));
     if (result.exitCode === 0) {
       ok(`Removed ${item.name}`);
+    } else if (keptDownload(result.output)) {
+      ok(`Removed ${item.name}, macOS frees the disk space after a restart`);
+      restart = true;
     } else {
       fail(`Removing ${item.name} failed`);
       info(result.output);
       failed = true;
     }
   }
+  if (restart) info("Restart your Mac to finish. Is a runtime back after the restart? Then run start-ios-simulator --prune once more.");
   return failed ? EXIT.failed : EXIT.ok;
 }

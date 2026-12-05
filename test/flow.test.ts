@@ -22,8 +22,8 @@ const ready: Inspection = {
 const bare: Inspection = { ...ready, xcode: null, licenseReady: false, sdkVersion: null, runtimes: [], simulators: [], deviceTypes: [] };
 
 const IMAGES = [
-  { id: "A", identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", version: "27.0", usable: true, sizeBytes: 8_100_000_000 },
-  { id: "B", identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5", version: "26.5", usable: true, sizeBytes: 8_500_000_000 },
+  { id: "A", identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", version: "27.0", build: "24A1", usable: true, sizeBytes: 8_100_000_000 },
+  { id: "B", identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5", version: "26.5", build: "23F77", usable: true, sizeBytes: 8_500_000_000 },
 ];
 
 let output: string[];
@@ -425,7 +425,7 @@ test("--prune lists the runtimes no simulator uses, all selected, and removes th
 });
 
 test("--prune also removes an unusable runtime and the simulators that cannot run anymore", async () => {
-  const images = [...IMAGES, { id: "C", identifier: IMAGES[0]!.identifier, version: "27.0", usable: false, sizeBytes: 8_100_000_000 }];
+  const images = [...IMAGES, { id: "C", identifier: IMAGES[0]!.identifier, version: "27.0", build: "24A1", usable: false, sizeBytes: 8_100_000_000 }];
   const usage = () => ({ usedRuntimes: new Set([IMAGES[0]!.identifier, IMAGES[1]!.identifier]), unavailable: 3 });
   assert.equal(await main(["--prune", "--yes"], fakeDeps({ listRuntimeImages: () => images, simulatorUsage: usage })), EXIT.ok);
   assert.deepEqual(calls.deleteRuntime!.map((c) => c[0]), ["C"]);
@@ -466,6 +466,14 @@ test("--prune needs Xcode, and a runtime that cannot be removed is reported", as
   const broken = fakeDeps({ deleteRuntime: async () => ({ output: "Cannot delete", exitCode: 1 }) });
   assert.equal(await main(["--prune", "--yes"], broken), EXIT.failed);
   assert.match(text(), /Removing iOS 26\.5 runtime, 8\.5 GB failed\s+Cannot delete/);
+});
+
+test("--prune says a runtime is removed when macOS only keeps its download, and asks for a restart", async () => {
+  const kept = { output: "Removed the runtime, but did not reclaim its MobileAsset: /System/Library/AssetsV2/x.asset/AssetData/", exitCode: 1 };
+  assert.equal(await main(["--prune", "--yes"], fakeDeps({ deleteRuntime: async () => kept })), EXIT.ok);
+  assert.match(text(), /✔ Removed iOS 26\.5 runtime, 8\.5 GB, macOS frees the disk space after a restart/);
+  assert.match(text(), /Restart your Mac to finish/);
+  assert.doesNotMatch(text(), /failed/);
 });
 
 // ─── what we say while we look ──────────────────────────────────────────────

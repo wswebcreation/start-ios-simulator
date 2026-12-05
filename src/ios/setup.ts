@@ -1,7 +1,7 @@
 import { dry, runPlan, type PlanResult, type Step } from "../plan.ts";
 import { fail, info, ok, settings, warn } from "../ui.ts";
 import { type Inspection, inspect } from "./inspect.ts";
-import { downloadRuntime, hasRuntime, listRuntimes, registerDownloadedRuntime } from "./runtimes.ts";
+import { downloadRuntime, hasRuntime, listRuntimes, runtimeImagesOf, waitForRuntime } from "./runtimes.ts";
 import { createSimulator, defaultDevice, expandName, findDevice, simulatorName } from "./simulators.ts";
 import { acceptLicenseAndInstallComponents, selectXcode } from "./xcode.ts";
 
@@ -76,7 +76,7 @@ export function planIos(state: Inspection, target: SetupTarget): Step[] {
       action: `download the iOS ${version ?? ""} simulator runtime (about 8 GB)`.replace("  ", " "),
       required: needWork,
       done: version !== null && state.runtimes.some((r) => r.version === version),
-      apply: () => runtimeStep(version),
+      apply: () => runtimeStep(version, state.sdkVersion),
     },
     {
       id: "simulators",
@@ -131,9 +131,13 @@ async function licenseStep(): Promise<boolean> {
   return false;
 }
 
-async function runtimeStep(version: string | null): Promise<boolean> {
+/** The iOS of this Xcode is downloaded without a version, see downloadRuntime. */
+const downloadVersion = (version: string, sdkVersion: string | null) => (version === sdkVersion ? null : version);
+
+async function runtimeStep(version: string | null, sdkVersion: string | null): Promise<boolean> {
   if (settings.dryRun) {
-    dry(`would run: xcodebuild -downloadPlatform iOS${version ? ` -buildVersion ${version}` : ""}`);
+    const asked = version && version !== sdkVersion ? ` -buildVersion ${version}` : "";
+    dry(`would run: xcodebuild -downloadPlatform iOS${asked}`);
     return true;
   }
   if (!hasXcode()) {
@@ -144,15 +148,39 @@ async function runtimeStep(version: string | null): Promise<boolean> {
     fail("We cannot tell which iOS version your Xcode needs. Give it with --ios, like --ios 27.0");
     return false;
   }
-  if (!hasRuntime(version)) downloadRuntime(version);
-  // Xcode 27 can download a runtime without registering it, see registerDownloadedRuntime
-  if (hasRuntime(version) || registerDownloadedRuntime(version)) {
+  if (hasRuntime(version)) {
     ok(`iOS ${version} simulator runtime installed`);
     return true;
   }
-  fail(`The iOS ${version} runtime is not available. Check your internet connection and the free disk space (8 GB), then run this setup again.`);
-  info("If it keeps failing, open Xcode > Settings > Components and download iOS from there.");
+
+  // It is on disk, but macOS does not use it. Another download only adds another copy of 8 GB that is not used either.
+  const onDisk = runtimeImagesOf(version);
+  if (onDisk.length > 0) {
+    const builds = [...new Set(onDisk.map((i) => i.build).filter(Boolean))].join(", ");
+    fail(`iOS ${version} is downloaded (${onDisk.length === 1 ? "1 copy" : `${onDisk.length} copies`}${builds ? `, build ${builds}` : ""}), but macOS does not use it.`);
+    stuckRuntimeHelp();
+    return false;
+  }
+
+  if (!downloadRuntime(downloadVersion(version, sdkVersion))) {
+    fail(`Downloading the iOS ${version} runtime did not work. Check your internet connection and the free disk space (8 GB), then run this setup again.`);
+    info("If it keeps failing, open Xcode > Settings > Components and download iOS from there.");
+    return false;
+  }
+  if (await waitForRuntime(version)) {
+    ok(`iOS ${version} simulator runtime installed`);
+    return true;
+  }
+  fail(`The iOS ${version} runtime is downloaded, but macOS does not use it.`);
+  stuckRuntimeHelp();
   return false;
+}
+
+function stuckRuntimeHelp() {
+  info("This is how to fix it:");
+  info("  1. Restart your Mac, and run this setup again. Often that is enough.");
+  info("  2. Still not? Remove the runtime with: start-ios-simulator --prune");
+  info("  3. Restart your Mac again, and download iOS from Xcode > Settings > Components.");
 }
 
 /** simctl only answers when Xcode is there and ready. */

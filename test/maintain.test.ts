@@ -7,6 +7,7 @@ const image = (version: string, extra: Partial<RuntimeImage> = {}): RuntimeImage
   id: `ID-${version}`,
   identifier: `com.apple.CoreSimulator.SimRuntime.iOS-${version.replace(".", "-")}`,
   version,
+  build: "24A1",
   usable: true,
   sizeBytes: 8_000_000_000,
   ...extra,

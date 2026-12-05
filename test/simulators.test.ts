@@ -102,7 +102,7 @@ test("booting a simulator that is booted already is not a failure", () => {
   assert.deepEqual(s.bootSimulator("U"), { ok: false, output: "Invalid device: U" });
 });
 
-test("which runtimes have simulators, and how many simulators cannot run anymore", () => {
+test("which runtimes have simulators that can run, and how many simulators cannot run anymore", () => {
   runFile.mock.mockImplementation(() => result(JSON.stringify({
     devices: {
       "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [device("A")],
@@ -111,7 +111,7 @@ test("which runtimes have simulators, and how many simulators cannot run anymore
     },
   })));
   const usage = s.simulatorUsage()!;
-  assert.deepEqual([...usage.usedRuntimes], ["com.apple.CoreSimulator.SimRuntime.iOS-27-0", "com.apple.CoreSimulator.SimRuntime.iOS-13-0"]);
+  assert.deepEqual([...usage.usedRuntimes], ["com.apple.CoreSimulator.SimRuntime.iOS-27-0"], "simulators that cannot run do not keep a broken runtime");
   assert.equal(usage.unavailable, 2);
   runFile.mock.mockImplementation(() => result("error", 1));
   assert.equal(s.simulatorUsage(), null);

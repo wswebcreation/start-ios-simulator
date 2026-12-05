@@ -1,17 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { after, beforeEach, mock, test } from "node:test";
+import { beforeEach, mock, test } from "node:test";
 
 const result = (output = "", exitCode = 0) => ({ output, exitCode });
 const runFile = mock.fn((_file: string, _args?: string[], _options?: unknown) => result());
 const runFileAsync = mock.fn(async (_file: string, _args?: string[]) => result());
 mock.module("../src/shell.ts", { namedExports: { IS_MAC: true, run: () => null, runFile, runFileAsync } });
 const runtimes = await import("../src/ios/runtimes.ts");
-
-const root = mkdtempSync(join(tmpdir(), "start-ios-simulator-runtimes-"));
-after(() => rmSync(root, { recursive: true, force: true }));
 
 const runtime = (version: string, extra = {}) => ({
   platform: "iOS",
@@ -64,41 +58,23 @@ test("the download asks for the matching architecture, and for a version only wh
   assert.equal(runtimes.downloadRuntime(null), false);
 });
 
-test("a runtime that was downloaded but not registered is added from its disk image", () => {
-  const stuck = join(root, "runtime");
-  mkdirSync(join(stuck, "Restore"), { recursive: true });
-  writeFileSync(join(stuck, "Restore", "iOS.dmg"), "");
-  const image = { runtimeIdentifier: runtimes.runtimeId("27.0"), state: "Ready", signatureState: "Invalid", path: stuck };
-  let registered = false;
-  runFile.mock.mockImplementation((_file, args = []) => {
-    if (args[1] === "runtime" && args[2] === "list") return result(JSON.stringify({ A: image }));
-    if (args[2] === "add") {
-      registered = true;
-      return result();
-    }
-    if (args[1] === "list") return result(JSON.stringify({ runtimes: registered ? [runtime("27.0")] : [] }));
-    return result();
-  });
-  assert.equal(runtimes.registerDownloadedRuntime("27.0"), true);
-  assert.ok(runFile.mock.calls.some((c) => c.arguments[1]!.join(" ") === `simctl runtime add ${join(stuck, "Restore", "iOS.dmg")}`));
+test("waiting for a runtime that was just downloaded stops as soon as simctl can use it", async () => {
+  let asked = 0;
+  runFile.mock.mockImplementation(() => result(JSON.stringify({ runtimes: ++asked >= 3 ? [runtime("27.0")] : [] })));
+  assert.equal(await runtimes.waitForRuntime("27.0", { timeoutMs: 1_000, intervalMs: 1 }), true);
+  assert.equal(asked, 3);
 });
 
-test("there is nothing to register when no runtime is stuck, or the disk image is missing", () => {
-  runFile.mock.mockImplementation(() => result(JSON.stringify({})));
-  assert.equal(runtimes.registerDownloadedRuntime("27.0"), false);
-
-  const image = { runtimeIdentifier: runtimes.runtimeId("27.0"), state: "Ready", signatureState: "Invalid", path: join(root, "nothing-here") };
-  runFile.mock.mockImplementation(() => result(JSON.stringify({ A: image })));
-  assert.equal(runtimes.registerDownloadedRuntime("27.0"), false);
-  const verified = { ...image, signatureState: "Verified" };
-  runFile.mock.mockImplementation(() => result(JSON.stringify({ A: verified })));
-  assert.equal(runtimes.registerDownloadedRuntime("27.0"), false);
+test("waiting for a runtime gives up when simctl never sees it", async () => {
+  runFile.mock.mockImplementation(() => result(JSON.stringify({ runtimes: [] })));
+  assert.equal(await runtimes.waitForRuntime("27.0", { timeoutMs: 20, intervalMs: 5 }), false);
 });
 
 const image = (version: string, extra = {}) => ({
   platformIdentifier: "com.apple.platform.iphonesimulator",
   runtimeIdentifier: runtimes.runtimeId(version),
   version,
+  build: "24A1",
   state: "Ready",
   sizeBytes: 8_000_000_000,
   ...extra,
@@ -112,6 +88,7 @@ test("the runtimes on disk are the iOS ones, with their size, and an unusable on
     D: { ...image("12.0"), platformIdentifier: "com.apple.platform.appletvsimulator" },
   });
   assert.deepEqual(list.map((i) => [i.id, i.version, i.usable]), [["B", "27.0", true], ["C", "27.0", false], ["A", "26.5", true]]);
+  assert.equal(list[0]!.build, "24A1");
   assert.equal(list[0]!.sizeBytes, 8_000_000_000);
   assert.deepEqual(runtimes.parseRuntimeImages(null), []);
 });
@@ -122,6 +99,19 @@ test("listRuntimeImages asks simctl, and is null when simctl does not work", () 
   assert.deepEqual(runFile.mock.calls[0]!.arguments[1], ["simctl", "runtime", "list", "-j"]);
   runFile.mock.mockImplementation(() => result("error", 1));
   assert.equal(runtimes.listRuntimeImages(), null);
+});
+
+test("the images of one version are found, the unusable ones too", () => {
+  runFile.mock.mockImplementation(() => result(JSON.stringify({ A: image("26.5"), B: image("27.2"), C: image("27.2", { state: "Unusable" }) })));
+  assert.deepEqual(runtimes.runtimeImagesOf("27.2").map((i) => i.id), ["B", "C"]);
+  assert.deepEqual(runtimes.runtimeImagesOf("18.0"), []);
+  runFile.mock.mockImplementation(() => result("error", 1));
+  assert.deepEqual(runtimes.runtimeImagesOf("27.2"), [], "nothing when simctl does not work");
+});
+
+test("a delete that kept the download of the runtime is recognised", () => {
+  assert.equal(runtimes.keptDownload("Removed the runtime, but did not reclaim its MobileAsset: /System/Library/AssetsV2/x"), true);
+  assert.equal(runtimes.keptDownload("Cannot stage disk image or bundle for delete"), false);
 });
 
 test("a runtime is deleted by its id", async () => {

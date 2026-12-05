@@ -1,6 +1,5 @@
-import { readdirSync } from "node:fs";
 import { arch } from "node:os";
-import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { runFile, runFileAsync, type RunResult } from "../shell.ts";
 
 export interface DeviceType {
@@ -58,7 +57,8 @@ export const hasRuntime = (version: string) => (listRuntimes() ?? []).some((r) =
 /**
  * Download the iOS runtime (about 8 GB), Xcode shows its own progress.
  * On Apple Silicon Xcode 27 only finds it when we ask for the arm64 variant.
- * Without a version it is the one that belongs to the installed Xcode.
+ * Without a version it is the one that belongs to the installed Xcode. Ask for a version only when it is another one than
+ * the iOS of this Xcode: `-buildVersion 27.2` can give a beta build of 27.2 that this Xcode does not use.
  */
 export function downloadRuntime(version: string | null): boolean {
   const variant = arch() === "arm64" ? "arm64" : "universal";
@@ -66,22 +66,14 @@ export function downloadRuntime(version: string | null): boolean {
   return runFile("xcodebuild", args, { inherit: true }).exitCode === 0;
 }
 
-/**
- * Xcode 27 can download a runtime that it then fails to register: `simctl runtime list` shows it as "Ready", but its
- * signature check fails so `simctl list runtimes` stays empty and no simulator can be created. The download does contain
- * a plain .dmg, and adding that one registers the runtime the old way (an APFS clone, so it costs almost no disk space).
- */
-export function registerDownloadedRuntime(version: string): boolean {
-  const images: any[] = Object.values(simctlJson(["runtime", "list"]) ?? {});
-  const stuck = images.find((i) => i.runtimeIdentifier === runtimeId(version) && i.state === "Ready" && i.signatureState !== "Verified" && i.path);
-  if (!stuck) return false;
-  try {
-    const restore = join(stuck.path, "Restore");
-    const dmg = readdirSync(restore).find((file) => file.endsWith(".dmg"));
-    return Boolean(dmg) && simctl(["runtime", "add", join(restore, dmg!)]).exitCode === 0 && hasRuntime(version);
-  } catch {
-    return false;
+/** A runtime that was just downloaded takes a moment before simctl can use it. */
+export async function waitForRuntime(version: string, { timeoutMs = 30_000, intervalMs = 2_000 } = {}): Promise<boolean> {
+  const until = Date.now() + timeoutMs;
+  while (!hasRuntime(version)) {
+    if (Date.now() >= until) return false;
+    await sleep(intervalMs);
   }
+  return true;
 }
 
 /** A downloaded iOS runtime on disk. There can be more than one of the same version, and one that is unusable. */
@@ -89,6 +81,8 @@ export interface RuntimeImage {
   id: string;
   identifier: string;
   version: string;
+  /** Like "24B8117", there can be more than one build of the same version */
+  build: string;
   usable: boolean;
   sizeBytes: number;
 }
@@ -97,7 +91,7 @@ export interface RuntimeImage {
 export function parseRuntimeImages(json: any): RuntimeImage[] {
   return Object.entries<any>(json ?? {})
     .filter(([, i]) => i?.platformIdentifier === "com.apple.platform.iphonesimulator" && typeof i.runtimeIdentifier === "string")
-    .map(([id, i]) => ({ id, identifier: i.runtimeIdentifier, version: String(i.version), usable: i.state === "Ready", sizeBytes: Number(i.sizeBytes) || 0 }))
+    .map(([id, i]) => ({ id, identifier: i.runtimeIdentifier, version: String(i.version), build: String(i.build ?? ""), usable: i.state === "Ready", sizeBytes: Number(i.sizeBytes) || 0 }))
     .sort((a, b) => compareVersions(b.version, a.version) || a.id.localeCompare(b.id));
 }
 
@@ -107,5 +101,14 @@ export function listRuntimeImages(): RuntimeImage[] | null {
   return json ? parseRuntimeImages(json) : null;
 }
 
+/** The images of one iOS version on disk, usable or not. */
+export const runtimeImagesOf = (version: string) => (listRuntimeImages() ?? []).filter((image) => image.version === version);
+
 /** Removing the disk image of a runtime takes a moment, so this does not block the spinner. */
 export const deleteRuntime = (id: string): Promise<RunResult> => runFileAsync("xcrun", ["simctl", "runtime", "delete", id]);
+
+/**
+ * simctl can remove a runtime but keep its download, and then exits with an error. The runtime is gone from the list,
+ * but the disk space only comes back after a restart, and the runtime can come back under a new id.
+ */
+export const keptDownload = (output: string) => /did not reclaim its MobileAsset/i.test(output);

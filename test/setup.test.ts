@@ -10,7 +10,8 @@ const pro = { name: "iPhone 18 Pro", identifier: "id-18-pro", family: "iPhone" }
 const runtime27 = { version: "27.0", identifier: realRuntimes.runtimeId("27.0"), deviceTypes: [pro] };
 
 const downloadRuntime = mock.fn((_version: string | null) => true);
-const registerDownloadedRuntime = mock.fn((_version: string) => false);
+const waitForRuntime = mock.fn(async (_version: string) => false);
+const runtimeImagesOf = mock.fn((_version: string): ReturnType<typeof realRuntimes.runtimeImagesOf> => []);
 const hasRuntime = mock.fn((_version: string) => false);
 const listRuntimes = mock.fn((): (typeof runtime27)[] | null => [runtime27]);
 const createSimulator = mock.fn((_name: string, _device: string, _version: string) => ({ output: "", exitCode: 0 }));
@@ -18,7 +19,7 @@ const acceptLicenseAndInstallComponents = mock.fn(() => true);
 const selectXcode = mock.fn((_app: string) => true);
 const inspect = mock.fn((): Pick<Inspection, "xcode"> => ({ xcode: { version: "27.0", path: "/x" } }));
 
-mock.module("../src/ios/runtimes.ts", { namedExports: { ...realRuntimes, downloadRuntime, registerDownloadedRuntime, hasRuntime, listRuntimes } });
+mock.module("../src/ios/runtimes.ts", { namedExports: { ...realRuntimes, downloadRuntime, waitForRuntime, runtimeImagesOf, hasRuntime, listRuntimes } });
 mock.module("../src/ios/simulators.ts", { namedExports: { ...realSimulators, createSimulator } });
 mock.module("../src/ios/xcode.ts", { namedExports: { ...realXcode, acceptLicenseAndInstallComponents, selectXcode } });
 mock.module("../src/ios/inspect.ts", { namedExports: { inspect } });
@@ -43,11 +44,12 @@ const step = (steps: ReturnType<typeof plan>, id: string) => steps.find((s) => s
 let output: string[];
 
 beforeEach(() => {
-  for (const fn of [downloadRuntime, registerDownloadedRuntime, hasRuntime, listRuntimes, createSimulator, acceptLicenseAndInstallComponents, selectXcode, inspect]) fn.mock.resetCalls();
+  for (const fn of [downloadRuntime, waitForRuntime, runtimeImagesOf, hasRuntime, listRuntimes, createSimulator, acceptLicenseAndInstallComponents, selectXcode, inspect]) fn.mock.resetCalls();
   hasRuntime.mock.mockImplementation(() => false);
   listRuntimes.mock.mockImplementation(() => [runtime27]);
   downloadRuntime.mock.mockImplementation(() => true);
-  registerDownloadedRuntime.mock.mockImplementation(() => false);
+  waitForRuntime.mock.mockImplementation(async () => false);
+  runtimeImagesOf.mock.mockImplementation(() => []);
   createSimulator.mock.mockImplementation(() => ({ output: "", exitCode: 0 }));
   inspect.mock.mockImplementation(() => ({ xcode: { version: "27.0", path: "/x" } }));
   settings.yes = true;
@@ -132,24 +134,54 @@ test("the licence step needs Xcode, and tells how to do it by hand when it fails
   assert.match(output.join("\n"), /sudo xcodebuild -license accept[\s\S]*sudo xcodebuild -runFirstLaunch/);
 });
 
-test("the runtime is downloaded, and registered by hand when Xcode does not", async () => {
-  const steps = plan(bare, defaultTarget(bare, "27.0"));
-  hasRuntime.mock.mockImplementation(() => false);
-  registerDownloadedRuntime.mock.mockImplementation(() => true);
-  assert.equal(await step(steps, "runtime").apply(), true);
-  assert.deepEqual(downloadRuntime.mock.calls[0]!.arguments, ["27.0"]);
-  assert.equal(registerDownloadedRuntime.mock.callCount(), 1);
-
-  downloadRuntime.mock.resetCalls();
-  hasRuntime.mock.mockImplementation(() => true);
-  assert.equal(await step(steps, "runtime").apply(), true);
-  assert.equal(downloadRuntime.mock.callCount(), 0, "no download for a runtime that is there");
+test("the runtime of this Xcode is downloaded without a version, and is ready once simctl sees it", async () => {
+  const state = { ...bare, sdkVersion: "27.2" };
+  waitForRuntime.mock.mockImplementation(async () => true);
+  assert.equal(await step(plan(state, defaultTarget(state, "27.2")), "runtime").apply(), true);
+  assert.deepEqual(downloadRuntime.mock.calls[0]!.arguments, [null], "a version would give a beta build that this Xcode does not use");
+  assert.deepEqual(waitForRuntime.mock.calls[0]!.arguments, ["27.2"]);
+  assert.match(output.join("\n"), /iOS 27\.2 simulator runtime installed/);
 });
 
-test("a runtime that cannot be had stops the setup with a way out", async () => {
-  const steps = plan(bare, defaultTarget(bare, "27.0"));
-  assert.equal(await step(steps, "runtime").apply(), false);
-  assert.match(output.join("\n"), /iOS 27\.0 runtime is not available[\s\S]*Settings > Components/);
+test("another iOS than the one of this Xcode is downloaded by its version", async () => {
+  const state = { ...bare, sdkVersion: "27.2" };
+  waitForRuntime.mock.mockImplementation(async () => true);
+  assert.equal(await step(plan(state, defaultTarget(state, "26.5")), "runtime").apply(), true);
+  assert.deepEqual(downloadRuntime.mock.calls[0]!.arguments, ["26.5"]);
+});
+
+test("a runtime that is there is not downloaded again", async () => {
+  hasRuntime.mock.mockImplementation(() => true);
+  assert.equal(await step(plan(bare, defaultTarget(bare, "27.0")), "runtime").apply(), true);
+  assert.equal(downloadRuntime.mock.callCount(), 0);
+});
+
+test("a runtime that is on disk but not used is not downloaded again, and the way out is shown", async () => {
+  const images = [
+    { id: "A", identifier: runtime27.identifier, version: "27.0", build: "24A1", usable: true, sizeBytes: 8e9 },
+    { id: "B", identifier: runtime27.identifier, version: "27.0", build: "24A1s", usable: false, sizeBytes: 8e9 },
+  ];
+  runtimeImagesOf.mock.mockImplementation(() => images);
+  assert.equal(await step(plan(bare, defaultTarget(bare, "27.0")), "runtime").apply(), false);
+  assert.equal(downloadRuntime.mock.callCount(), 0, "another download only adds another copy");
+  const text = output.join("\n");
+  assert.match(text, /iOS 27\.0 is downloaded \(2 copies, build 24A1, 24A1s\), but macOS does not use it/);
+  assert.match(text, /Restart your Mac[\s\S]*start-ios-simulator --prune[\s\S]*Settings > Components/);
+});
+
+test("a download that fails points to the internet connection and the disk space", async () => {
+  downloadRuntime.mock.mockImplementation(() => false);
+  assert.equal(await step(plan(bare, defaultTarget(bare, "27.0")), "runtime").apply(), false);
+  assert.match(output.join("\n"), /Downloading the iOS 27\.0 runtime did not work\. Check your internet connection[\s\S]*Settings > Components/);
+  assert.equal(waitForRuntime.mock.callCount(), 0);
+});
+
+test("a download that macOS does not use says so, instead of blaming the internet connection", async () => {
+  assert.equal(await step(plan(bare, defaultTarget(bare, "27.0")), "runtime").apply(), false);
+  const text = output.join("\n");
+  assert.match(text, /The iOS 27\.0 runtime is downloaded, but macOS does not use it/);
+  assert.match(text, /Restart your Mac/);
+  assert.doesNotMatch(text, /internet connection/);
 });
 
 test("the runtime step needs Xcode and a version", async () => {
@@ -203,6 +235,11 @@ test("a dry run says what it would do and changes nothing", async () => {
   assert.match(text, /\[dry run\] would run: sudo xcode-select -s \/Applications\/Xcode\.app/);
   assert.match(text, /would run: sudo xcodebuild -license accept/);
   assert.match(text, /would run: xcodebuild -downloadPlatform iOS -buildVersion 27\.0/);
+
+  output = [];
+  const xcode = { ...state, sdkVersion: "27.0" };
+  assert.equal(await step(plan(xcode, defaultTarget(xcode, "27.0")), "runtime").apply(), true);
+  assert.match(output.join("\n"), /would run: xcodebuild -downloadPlatform iOS$/m, "no version for the iOS of this Xcode");
   assert.match(text, /would create iPhone_17_Pro_iOS_27_0/);
   assert.equal(downloadRuntime.mock.callCount() + createSimulator.mock.callCount() + acceptLicenseAndInstallComponents.mock.callCount(), 0);
 });

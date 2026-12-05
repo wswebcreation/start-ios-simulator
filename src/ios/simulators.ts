@@ -101,7 +101,8 @@ export function simulatorUsage(): { usedRuntimes: Set<string>; unavailable: numb
   const usedRuntimes = new Set<string>();
   let unavailable = 0;
   for (const [runtime, devices] of Object.entries<any[]>(json.devices ?? {})) {
-    if (devices.length > 0) usedRuntimes.add(runtime);
+    // A simulator that cannot run does not use its runtime: then that runtime is on disk but broken, and can go
+    if (devices.some((d) => d.isAvailable !== false)) usedRuntimes.add(runtime);
     unavailable += devices.filter((d) => d.isAvailable === false).length;
   }
   return { usedRuntimes, unavailable };
