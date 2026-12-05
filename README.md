@@ -20,6 +20,7 @@ Requires Node.js 24 or newer and a Mac with [Xcode](https://apps.apple.com/app/x
 | `start-ios-simulator --create` | Create a simulator, pick the iOS version, device and name from a list |
 | `start-ios-simulator --delete` | Delete simulators, see [below](#deleting-simulators) |
 | `start-ios-simulator --prune` | Remove iOS runtimes no simulator uses, see [below](#freeing-disk-space) |
+| `start-ios-simulator --remove-runtime` | Remove an iOS runtime and the simulators on it, see [below](#removing-an-ios-version) |
 
 Every simulator opens in a window of its own (on Xcode 27 and newer too, where the Simulator app has been replaced by Device Hub). It waits until the simulator has booted, remembers the one you used last, and leaves the simulator running when the command ends. A simulator that is running already is not restarted.
 
@@ -53,6 +54,8 @@ start-ios-simulator --delete Test_1_iOS_27_0 --delete Test_2_iOS_27_0
 
 You are asked to confirm first, `--yes` skips the question and `--dry-run` only shows what would be deleted. A simulator that is running is shut down first. `--delete` cannot be combined with `--create` or a simulator to start.
 
+When you delete the last simulator of an iOS runtime, you are asked whether to remove that runtime too (about 8 GB). With `--yes` it is only mentioned and the runtime stays, so a script that deletes simulators and then creates new ones does not have to download the runtime again.
+
 ### Freeing disk space
 
 ```
@@ -60,6 +63,22 @@ start-ios-simulator --prune
 ```
 
 Every iOS runtime is about 8 GB. `--prune` lists the runtimes that no simulator uses, the unusable ones, and the simulators that cannot run anymore because their iOS is gone. Everything is selected, deselect what you want to keep. A runtime can be downloaded again later with `--setup`. Use `--dry-run` to only see them, and `--yes` to remove everything without asking.
+
+### Removing an iOS version
+
+```
+start-ios-simulator --remove-runtime
+```
+
+`--prune` only removes what nobody uses. To remove an iOS version you still have simulators for, use `--remove-runtime`. Without a version you get a list of every iOS runtime on your Mac, with its size and the simulators on it. Nothing is selected, you select what goes. With a version it goes straight to the question:
+
+```
+start-ios-simulator --remove-runtime 26.4
+```
+
+The question names every simulator that is deleted with the runtime. The simulators are deleted first (a running one is shut down), and the runtime is only removed when all of them are gone. `26` works too, as long as there is only one iOS 26.x on your Mac. Is there a second build of the same iOS? Then removing one build keeps the simulators, they go on with the other.
+
+`--yes` skips the question, `--dry-run` only shows what would be removed. Removing the iOS of your Xcode is allowed: the next start offers to download it again.
 
 ### When something is missing
 
@@ -90,6 +109,9 @@ Setup
   --delete [name]    Delete the simulator with this name (or UDID), repeat it for more.
                      Without a name you pick the simulators to delete from a list
   --prune            Remove the iOS runtimes no simulator uses, and the simulators that cannot run anymore
+  --remove-runtime [version]
+                     Remove the iOS runtime of this version, like 26.4, and the simulators on it.
+                     Without a version you pick the runtimes to remove from a list
   --device <device>  The iPhone or iPad for the simulators to create (default: the newest iPhone Pro)
   --dry-run          Show what the setup would do, without changing anything
 

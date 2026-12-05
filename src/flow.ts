@@ -4,13 +4,13 @@ import { HELP, UsageError, hasStartOptions, parseOptions, type Options } from ".
 import { printAbout, printBanner } from "./banner.ts";
 import { readConfig, writeConfig } from "./config.ts";
 import { type Inspection, inspect } from "./ios/inspect.ts";
-import { unusedRuntimes, runtimeLabel, formatSize } from "./ios/maintain.ts";
-import { compareVersions, deleteRuntime, keptDownload, listRuntimeImages } from "./ios/runtimes.ts";
+import { findRuntimes, formatSize, orphanedRuntimes, runtimeLabel, runtimesPhrase, simulatorsOf, unusedRuntimes } from "./ios/maintain.ts";
+import { type RuntimeImage, compareVersions, deleteRuntime, keptDownload, listRuntimeImages, runtimeId } from "./ios/runtimes.ts";
 import { askedTarget, defaultTarget, namedTarget, planIos } from "./ios/setup.ts";
 import { type Simulator, bootSimulator, deleteSimulator, deleteUnavailableSimulators, eraseSimulator, findSimulator, label, matchesIos, openSimulatorApp, shutdownSimulator, simulatorUsage, waitForBoot } from "./ios/simulators.ts";
 import { blocking, runPlan, showPlan, type Step } from "./plan.ts";
 import { askNewSimulators, type NewSimulator } from "./wizard.ts";
-import { IS_MAC } from "./shell.ts";
+import { IS_MAC, type RunResult } from "./shell.ts";
 import { bold, cyan, dim, fail, info, ok, settings, startSpinner, warn } from "./ui.ts";
 
 /** Everything the flow reaches out to, so a test can replace the parts it does not want to run for real. */
@@ -95,6 +95,7 @@ async function run(opts: Options, deps: Deps): Promise<number> {
   let state = await busy(deps, lookingText(opts), deps.inspect);
   if (opts.delete.length > 0) return deleteSimulators(opts, state, deps);
   if (opts.prune) return prune(opts, state, deps);
+  if (opts.removeRuntime.length > 0) return removeRuntimes(opts, state, deps);
   let asked: NewSimulator[] | null = null;
   if (opts.create[0] === "") ({ opts, asked } = await askForSimulators(opts, state, deps));
 
@@ -285,7 +286,7 @@ async function busy<T>(deps: Deps, text: string, work: () => Promise<T>): Promis
 
 /** What we say while we look at the machine, depending on what was asked. */
 const lookingText = (opts: Options) =>
-  opts.delete.length > 0 ? "Looking up your simulators..." : opts.prune ? "Checking your iOS runtimes..." : opts.check ? "Checking what is set up..." : "Checking your setup...";
+  opts.delete.length > 0 ? "Looking up your simulators..." : opts.prune || opts.removeRuntime.length > 0 ? "Checking your iOS runtimes..." : opts.check ? "Checking what is set up..." : "Checking your setup...";
 
 /** A bare --create: ask for the version once and the device and name of each simulator, and go on as if the version was given on the command line. */
 async function askForSimulators(opts: Options, state: Inspection, deps: Deps): Promise<{ opts: Options; asked: NewSimulator[] }> {
@@ -345,7 +346,16 @@ async function deleteSimulators(opts: Options, state: Inspection, deps: Deps): P
     }
   }
 
-  let allDeleted = true;
+  const failed = deleteAll(sims, deps);
+  const deleted = sims.filter((s) => !failed.includes(s));
+  const orphaned = deleted.length > 0 && state.xcode ? orphanedRuntimes(deps.listRuntimeImages() ?? [], deleted, state.simulators) : [];
+  const removed = orphaned.length > 0 ? await offerRuntimes(orphaned, opts, deps) : true;
+  return failed.length === 0 && removed ? EXIT.ok : EXIT.failed;
+}
+
+/** Shut down and delete these simulators, and say how it went. Returns the ones that could not be deleted. */
+function deleteAll(sims: Simulator[], deps: Deps): Simulator[] {
+  const failed: Simulator[] = [];
   for (const sim of sims) {
     if (sim.booted) deps.shutdownSimulator(sim.udid);
     const { output, exitCode } = deps.deleteSimulator(sim.udid);
@@ -354,11 +364,54 @@ async function deleteSimulators(opts: Options, state: Inspection, deps: Deps): P
     } else {
       fail(`Deleting ${label(sim)} failed`);
       info(output);
-      allDeleted = false;
+      failed.push(sim);
     }
   }
-  return allDeleted ? EXIT.ok : EXIT.failed;
+  // The last simulator is gone: then it is no longer the one to pick by default
+  const last = deps.readConfig().lastSimulator;
+  if (last && sims.some((s) => s.udid === last && !failed.includes(s))) deps.writeConfig({ lastSimulator: undefined });
+  return failed;
 }
+
+/**
+ * After --delete: runtimes that lost their last simulator are about 8 GB each, so we offer to remove them too.
+ * Not with --yes: a script that deletes simulators often creates new ones on the same runtime next, that should not cost a download.
+ */
+async function offerRuntimes(images: RuntimeImage[], opts: Options, deps: Deps): Promise<boolean> {
+  const bytes = images.reduce((total, i) => total + i.sizeBytes, 0);
+  const what = runtimesPhrase(images);
+  const has = images.length === 1 ? "has" : "have";
+  if (!deps.interactive || opts.yes) {
+    info(`${capitalize(what)} (${formatSize(bytes)}) ${has} no simulators anymore. Remove ${images.length === 1 ? "it" : "them"} with start-ios-simulator --prune.`);
+    return true;
+  }
+  const sure = await deps.confirm({ message: `${capitalize(what)} (${formatSize(bytes)}) ${has} no simulators anymore. Remove ${images.length === 1 ? "it" : "them"} too? A runtime can be downloaded again later.`, default: false });
+  if (!sure) return true;
+
+  const results = [];
+  for (const image of images) results.push(reportRemoval(runtimeLabel(image), await busy(deps, `Removing ${runtimeLabel(image)}...`, () => deps.deleteRuntime(image.id))));
+  if (results.includes("restart")) restartHint();
+  return !results.includes("failed");
+}
+
+const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** Say how removing a runtime (or something else) went: removed, removed once the Mac restarts, or failed. */
+function reportRemoval(name: string, result: RunResult): "removed" | "restart" | "failed" {
+  if (result.exitCode === 0) {
+    ok(`Removed ${name}`);
+    return "removed";
+  }
+  if (keptDownload(result.output)) {
+    ok(`Removed ${name}, macOS frees the disk space after a restart`);
+    return "restart";
+  }
+  fail(`Removing ${name} failed`);
+  info(result.output);
+  return "failed";
+}
+
+const restartHint = () => info("Restart your Mac to finish. Is a runtime back after the restart? Then run start-ios-simulator --prune once more.");
 
 /** --prune: remove the iOS runtimes that no simulator runs on (about 8 GB each), and the simulators that lost their runtime. */
 async function prune(opts: Options, state: Inspection, deps: Deps): Promise<number> {
@@ -407,21 +460,103 @@ async function prune(opts: Options, state: Inspection, deps: Deps): Promise<numb
     }
   }
 
-  let failed = false;
-  let restart = false;
+  const results = [];
   for (const item of picked) {
     const result = await busy(deps, `Removing ${item.name}...`, () => (item.value === "unavailable" ? deps.deleteUnavailableSimulators() : deps.deleteRuntime(item.value.slice("runtime:".length))));
-    if (result.exitCode === 0) {
-      ok(`Removed ${item.name}`);
-    } else if (keptDownload(result.output)) {
-      ok(`Removed ${item.name}, macOS frees the disk space after a restart`);
-      restart = true;
-    } else {
-      fail(`Removing ${item.name} failed`);
-      info(result.output);
-      failed = true;
+    results.push(reportRemoval(item.name, result));
+  }
+  if (results.includes("restart")) restartHint();
+  return results.includes("failed") ? EXIT.failed : EXIT.ok;
+}
+
+/**
+ * --remove-runtime: remove iOS runtimes, also the ones in use, and the simulators that cannot run without them.
+ * The simulators go first: a runtime is only removed when all its simulators are deleted, so nothing is left half done.
+ */
+async function removeRuntimes(opts: Options, state: Inspection, deps: Deps): Promise<number> {
+  const images = state.xcode ? deps.listRuntimeImages() : null;
+  if (!images) {
+    fail("Could not read the iOS runtimes. Is Xcode installed? Run start-ios-simulator --check.");
+    return EXIT.failed;
+  }
+  if (images.length === 0) {
+    fail("There are no iOS runtimes to remove.");
+    return EXIT.failed;
+  }
+
+  const picked = new Map<string, RuntimeImage>();
+  if (opts.removeRuntime[0] === "") {
+    if (!deps.interactive) throw new UsageError("--remove-runtime without a version asks which runtimes, and there is no terminal to ask in. Give the version: --remove-runtime <version>");
+    // Nothing is selected: everything in this list is in use or could be, you pick what goes
+    const ids = await deps.checkbox({
+      message: "Which iOS runtimes do you want to remove? Their simulators are deleted too. (space to select, enter to continue)",
+      choices: images.map((image) => ({ value: image.id, name: runtimeChoice(image, images, state) })),
+    });
+    for (const image of images.filter((i) => ids.includes(i.id))) picked.set(image.id, image);
+    if (picked.size === 0) {
+      console.log("Nothing removed.");
+      return EXIT.ok;
+    }
+  } else {
+    for (const version of opts.removeRuntime) {
+      const found = findRuntimes(images, version);
+      if ("error" in found) {
+        fail(found.error);
+        return EXIT.failed;
+      }
+      for (const image of found.images) picked.set(image.id, image);
     }
   }
-  if (restart) info("Restart your Mac to finish. Is a runtime back after the restart? Then run start-ios-simulator --prune once more.");
-  return failed ? EXIT.failed : EXIT.ok;
+
+  const runtimes = [...picked.values()];
+  const sims = simulatorsOf(runtimes, images, state.simulators);
+  const sdk = state.sdkVersion;
+  const xcodeOwnGone = sdk !== null && runtimes.some((r) => r.version === sdk) && !images.some((i) => i.usable && i.version === sdk && !picked.has(i.id));
+
+  if (opts.check || opts.dryRun) {
+    for (const r of runtimes) info(`would remove ${runtimeLabel(r)}`);
+    for (const sim of sims) info(`would delete ${label(sim)}`);
+    return EXIT.ok;
+  }
+  if (deps.interactive && !opts.yes) {
+    const bytes = runtimes.reduce((total, r) => total + r.sizeBytes, 0);
+    const running = sims.some((s) => s.booted);
+    const message = [
+      `Remove ${runtimesPhrase(runtimes)} (${formatSize(bytes)})${sims.length ? ` and ${sims.length === 1 ? "the simulator" : `the ${sims.length} simulators`} on ${runtimes.length === 1 ? "it" : "them"}: ${sims.map(label).join(", ")}` : ""}?`,
+      sims.length ? "This removes the simulators and all their data." : "",
+      running ? "A simulator that runs is shut down first." : "",
+      xcodeOwnGone ? `iOS ${sdk} is the iOS of your Xcode, the next start offers to download it again.` : "A runtime can be downloaded again later with --setup.",
+    ];
+    const sure = await deps.confirm({ message: message.filter(Boolean).join(" "), default: false });
+    if (!sure) {
+      console.log("Nothing removed.");
+      return EXIT.ok;
+    }
+  }
+
+  const failedSims = deleteAll(sims, deps);
+  const blocked = new Set(failedSims.map((s) => runtimeId(s.version)));
+  const results = [];
+  for (const r of runtimes) {
+    if (blocked.has(r.identifier)) {
+      fail(`Kept the ${runtimeLabel(r)}, not all its simulators could be deleted`);
+      results.push("failed");
+      continue;
+    }
+    results.push(reportRemoval(runtimeLabel(r), await busy(deps, `Removing ${runtimeLabel(r)}...`, () => deps.deleteRuntime(r.id))));
+  }
+  if (results.includes("restart")) restartHint();
+  return failedSims.length === 0 && !results.includes("failed") ? EXIT.ok : EXIT.failed;
+}
+
+/** A runtime in the --remove-runtime list: its version and size, the build when there is more than one of the version, and what goes with it. */
+function runtimeChoice(image: RuntimeImage, images: RuntimeImage[], state: Inspection): string {
+  const sims = simulatorsOf([image], images, state.simulators);
+  const twin = images.some((i) => i.id !== image.id && i.version === image.version);
+  const notes = [
+    twin ? `build ${image.build}` : "",
+    image.version === state.sdkVersion ? "the iOS of your Xcode" : "",
+    sims.length === 0 ? "no simulators" : `${sims.length} simulator${sims.length === 1 ? "" : "s"}: ${sims.map((s) => s.name).join(", ")}`,
+  ].filter(Boolean);
+  return `${runtimeLabel(image)} ${dim(`(${notes.join(", ")})`)}`;
 }

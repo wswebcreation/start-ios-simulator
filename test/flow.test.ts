@@ -476,6 +476,124 @@ test("--prune says a runtime is removed when macOS only keeps its download, and 
   assert.doesNotMatch(text(), /failed/);
 });
 
+// ─── removing a runtime ─────────────────────────────────────────────────────
+
+const ON_DISK = [IMAGES[0]!, { id: "D", identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-4", version: "26.4", build: "23E1", usable: true, sizeBytes: 8_200_000_000 }];
+const onDisk = (overrides: Partial<Deps> = {}) => fakeDeps({ listRuntimeImages: () => ON_DISK, ...overrides });
+
+test("--remove-runtime with a version asks first, names the simulators that go, and deletes them before the runtime", async () => {
+  const order: string[] = [];
+  const deps = onDisk({
+    deleteSimulator: spy("deleteSimulator", (udid: string) => (order.push(udid), fine)),
+    deleteRuntime: spy("deleteRuntime", async (id: string) => (order.push(id), fine)),
+  });
+  assert.equal(await main(["--remove-runtime", "26.4"], deps), EXIT.ok);
+  const { message, default: answer } = arg("confirm") as { message: string; default: boolean };
+  assert.equal(message, "Remove the iOS 26.4 runtime (8.2 GB) and the 2 simulators on it: iPhone 17 Pro (iOS 26.4), iPad Air (iOS 26.4)? This removes the simulators and all their data. A runtime can be downloaded again later with --setup.");
+  assert.equal(answer, false);
+  assert.deepEqual(order, [SIMS[2]!.udid, SIMS[3]!.udid, "D"]);
+  assert.match(text(), /✔ Deleted iPad Air \(iOS 26\.4\)\s+✔ Removed iOS 26\.4 runtime, 8\.2 GB/);
+});
+
+test("--remove-runtime warns when it is the iOS of your Xcode, and shuts down a simulator that runs", async () => {
+  state = { ...ready, simulators: [{ ...SIMS[0]!, booted: true }, ...SIMS.slice(1)] };
+  assert.equal(await main(["--remove-runtime", "27"], onDisk()), EXIT.ok);
+  const { message } = arg("confirm") as { message: string };
+  assert.match(message, /A simulator that runs is shut down first\. iOS 27\.0 is the iOS of your Xcode, the next start offers to download it again\.$/);
+  assert.deepEqual(calls.shutdownSimulator!.at(-1), [SIMS[0]!.udid]);
+  assert.deepEqual(calls.deleteRuntime!.at(-1), ["A"]);
+});
+
+test("--remove-runtime without a version lets you pick from every runtime, nothing selected", async () => {
+  const checkbox = spy("checkbox", async () => ["D"]);
+  assert.equal(await main(["--remove-runtime", "--yes"], onDisk({ checkbox })), EXIT.ok);
+  const choices = (arg("checkbox") as { choices: { value: string; name: string; checked?: boolean }[] }).choices;
+  assert.deepEqual(choices.map((c) => [c.value, c.name.replace(/\x1b\[[0-9;]*m/g, ""), c.checked]), [
+    ["A", "iOS 27.0 runtime, 8.1 GB (the iOS of your Xcode, 2 simulators: iPhone 18 Pro, iPhone 17 Pro)", undefined],
+    ["D", "iOS 26.4 runtime, 8.2 GB (2 simulators: iPhone 17 Pro, iPad Air)", undefined],
+  ]);
+  assert.equal(calls.confirm, undefined, "--yes does not ask again");
+  assert.deepEqual(calls.deleteRuntime!.map((c) => c[0]), ["D"]);
+
+  assert.equal(await main(["--remove-runtime"], onDisk()), EXIT.ok);
+  assert.match(text(), /Nothing removed/);
+  assert.equal(calls.deleteRuntime!.length, 1, "nothing picked, nothing removed");
+});
+
+test("--remove-runtime keeps the simulators when another build of that iOS stays, and shows the builds", async () => {
+  const twins = [...ON_DISK, { ...ON_DISK[1]!, id: "E", build: "23E2" }];
+  const checkbox = spy("checkbox", async () => ["D"]);
+  assert.equal(await main(["--remove-runtime", "--yes"], fakeDeps({ listRuntimeImages: () => twins, checkbox })), EXIT.ok);
+  const names = (arg("checkbox") as { choices: { name: string }[] }).choices.map((c) => c.name.replace(/\x1b\[[0-9;]*m/g, ""));
+  assert.match(names[1]!, /\(build 23E1, no simulators\)/);
+  assert.equal(calls.deleteSimulator, undefined);
+  assert.deepEqual(calls.deleteRuntime!.map((c) => c[0]), ["D"]);
+});
+
+test("--remove-runtime does nothing when you say no, and --dry-run only shows what would go", async () => {
+  assert.equal(await main(["--remove-runtime", "26.4"], onDisk({ confirm: async () => false })), EXIT.ok);
+  assert.match(text(), /Nothing removed/);
+  assert.equal(await main(["--remove-runtime", "26.4", "--dry-run"], onDisk()), EXIT.ok);
+  assert.match(text(), /would remove iOS 26\.4 runtime, 8\.2 GB\s+would delete iPhone 17 Pro \(iOS 26\.4\)\s+would delete iPad Air \(iOS 26\.4\)/);
+  assert.equal(calls.deleteSimulator, undefined);
+  assert.equal(calls.deleteRuntime, undefined);
+});
+
+test("--remove-runtime explains what is wrong: no Xcode, no runtimes, no terminal, a version that is not there or not clear", async () => {
+  state = bare;
+  assert.equal(await main(["--remove-runtime", "26.4"], onDisk()), EXIT.failed);
+  assert.match(text(), /Could not read the iOS runtimes/);
+  state = ready;
+  assert.equal(await main(["--remove-runtime", "26.4"], fakeDeps({ listRuntimeImages: () => [] })), EXIT.failed);
+  assert.match(text(), /no iOS runtimes to remove/);
+  assert.equal(await main(["--remove-runtime"], onDisk({ interactive: false })), EXIT.usage);
+  assert.match(text(), /Give the version: --remove-runtime <version>/);
+  assert.equal(await main(["--remove-runtime", "25", "--yes"], onDisk()), EXIT.failed);
+  assert.match(text(), /There is no iOS 25 runtime/);
+  assert.equal(await main(["--remove-runtime", "26", "--yes"], fakeDeps({ listRuntimeImages: () => [ON_DISK[0]!, IMAGES[1]!, ON_DISK[1]!] })), EXIT.failed);
+  assert.match(text(), /more than one iOS 26 runtime: 26\.5, 26\.4/);
+  assert.equal(calls.deleteRuntime, undefined);
+});
+
+test("--remove-runtime keeps a runtime when one of its simulators cannot be deleted", async () => {
+  const deps = onDisk({ deleteSimulator: (udid: string) => (udid === SIMS[3]!.udid ? { output: "Unable to delete", exitCode: 1 } : fine) });
+  assert.equal(await main(["--remove-runtime", "26.4", "--yes"], deps), EXIT.failed);
+  assert.match(text(), /Deleting iPad Air \(iOS 26\.4\) failed[\s\S]*Kept the iOS 26\.4 runtime, 8\.2 GB, not all its simulators could be deleted/);
+  assert.equal(calls.deleteRuntime, undefined);
+});
+
+test("--remove-runtime asks for a restart when macOS keeps the download, and forgets the last simulator when it is deleted", async () => {
+  const kept = { output: "did not reclaim its MobileAsset", exitCode: 1 };
+  const deps = onDisk({ deleteRuntime: async () => kept, readConfig: () => ({ lastSimulator: SIMS[3]!.udid }) });
+  assert.equal(await main(["--remove-runtime", "26.4", "--yes"], deps), EXIT.ok);
+  assert.match(text(), /macOS frees the disk space after a restart[\s\S]*Restart your Mac to finish/);
+  assert.deepEqual(arg("writeConfig"), { lastSimulator: undefined });
+});
+
+test("--delete offers to remove a runtime that has no simulators anymore", async () => {
+  assert.equal(await main(["--delete", "iPad Air", "--delete", SIMS[2]!.udid], onDisk()), EXIT.ok);
+  const { message, default: answer } = arg("confirm") as { message: string; default: boolean };
+  assert.equal(message, "The iOS 26.4 runtime (8.2 GB) has no simulators anymore. Remove it too? A runtime can be downloaded again later.");
+  assert.equal(answer, false);
+  assert.deepEqual(calls.deleteRuntime!.at(-1), ["D"]);
+
+  // Saying no keeps it, and a simulator that is left on the runtime means nothing is offered
+  const answers = [true, false];
+  assert.equal(await main(["--delete", "iPad Air", "--delete", SIMS[2]!.udid], onDisk({ confirm: async () => answers.shift()! })), EXIT.ok);
+  assert.deepEqual(answers, [], "asked about the simulators and the runtime");
+  assert.equal(calls.deleteRuntime!.length, 1, "the runtime is kept");
+  delete calls.confirm;
+  assert.equal(await main(["--delete", "iPad Air"], onDisk()), EXIT.ok);
+  assert.equal(calls.confirm!.length, 1, "only the question about the simulator");
+});
+
+test("--delete --yes only says a runtime has no simulators anymore, it does not remove it", async () => {
+  assert.equal(await main(["--delete", "iPad Air", "--delete", SIMS[2]!.udid, "--yes"], onDisk()), EXIT.ok);
+  assert.match(text(), /The iOS 26\.4 runtime \(8\.2 GB\) has no simulators anymore\. Remove it with start-ios-simulator --prune\./);
+  assert.equal(calls.deleteRuntime, undefined);
+  assert.equal(calls.confirm, undefined);
+});
+
 // ─── what we say while we look ──────────────────────────────────────────────
 
 test("while we look at the machine a spinner says what we are doing, depending on what was asked", async () => {
@@ -485,8 +603,9 @@ test("while we look at the machine a spinner says what we are doing, depending o
   await main(["--check"], deps);
   await main(["--delete", "iPad Air", "--dry-run"], deps);
   await main(["--prune", "--dry-run"], deps);
+  await main(["--remove-runtime", "27.0", "--dry-run"], deps);
   await main(["--setup"], deps);
-  assert.deepEqual(texts, ["Checking your setup...", "Checking what is set up...", "Looking up your simulators...", "Checking your iOS runtimes...", "Checking your setup..."]);
+  assert.deepEqual(texts, ["Checking your setup...", "Checking what is set up...", "Looking up your simulators...", "Checking your iOS runtimes...", "Checking your iOS runtimes...", "Checking your setup..."]);
 
   texts.length = 0;
   state = { ...ready, simulators: [] };

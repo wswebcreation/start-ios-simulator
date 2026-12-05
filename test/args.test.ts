@@ -16,6 +16,7 @@ test("without arguments everything is off, and we wait for the boot", () => {
     create: [],
     delete: [],
     prune: false,
+    removeRuntime: [],
     device: undefined,
     help: false,
     version: false,
@@ -75,6 +76,20 @@ test("--delete and --prune cannot be combined with what starts or creates", () =
   assert.equal(parseOptions(["--prune", "--dry-run"]).prune, true);
 });
 
+test("--remove-runtime takes iOS versions, or none to pick from a list", () => {
+  assert.deepEqual(parseOptions(["--remove-runtime"]).removeRuntime, [""]);
+  assert.deepEqual(parseOptions(["--remove-runtime", "--dry-run"]).removeRuntime, [""]);
+  assert.deepEqual(parseOptions(["--remove-runtime", "26.4", "--remove-runtime", "25"]).removeRuntime, ["26.4", "25"]);
+  assert.throws(() => parseOptions(["--remove-runtime", "26.4", "--remove-runtime"]), /on its own/);
+  assert.throws(() => parseOptions(["--remove-runtime", "iOS 26"]), /"iOS 26" is not an iOS version/);
+});
+
+test("--remove-runtime cannot be combined with what starts, creates, deletes or prunes", () => {
+  for (const other of [["A"], ["--create", "B"], ["--delete", "A"], ["--prune"]]) {
+    assert.throws(() => parseOptions(["--remove-runtime", "26.4", ...other]), /--remove-runtime removes iOS runtimes/, other.join(" "));
+  }
+});
+
 test("mistakes in how the command is used are explained", () => {
   assert.throws(() => parseOptions(["--nope"]), (e) => e instanceof UsageError && /--help/.test(e.message));
   assert.throws(() => parseOptions(["A", "B"]), /Only one simulator/);
@@ -89,7 +104,7 @@ test("any option about how to start means we do not ask", () => {
 });
 
 test("the help lists every option", () => {
-  for (const flag of ["--erase", "--headless", "--no-wait", "--ios", "--setup", "--no-setup", "--create", "--delete", "--prune", "--device", "--dry-run", "--check", "--yes", "--help", "--version"]) {
+  for (const flag of ["--erase", "--headless", "--no-wait", "--ios", "--setup", "--no-setup", "--create", "--delete", "--prune", "--remove-runtime", "--device", "--dry-run", "--check", "--yes", "--help", "--version"]) {
     assert.ok(HELP.includes(flag), flag);
   }
 });

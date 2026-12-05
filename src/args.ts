@@ -25,6 +25,8 @@ export interface Options {
   delete: string[];
   /** Remove the iOS runtimes and simulators nobody uses */
   prune: boolean;
+  /** iOS runtimes to remove, with the simulators on them, by version. A "" is a --remove-runtime without a version: pick them from a list. */
+  removeRuntime: string[];
   /** The iPhone or iPad for the simulators to create, like "iPhone 17 Pro" */
   device?: string;
   help: boolean;
@@ -55,6 +57,9 @@ Setup
   --delete [name]    Delete the simulator with this name (or UDID), repeat it for more.
                      Without a name you pick the simulators to delete from a list
   --prune            Remove the iOS runtimes no simulator uses, and the simulators that cannot run anymore
+  --remove-runtime [version]
+                     Remove the iOS runtime of this version, like 26.4, and the simulators on it.
+                     Without a version you pick the runtimes to remove from a list
   --device <device>  The iPhone or iPad for the simulators to create (default: the newest iPhone Pro)
   --dry-run          Show what the setup would do, without changing anything
 
@@ -73,6 +78,9 @@ Examples
     start-ios-simulator --delete Test_iOS_27_0
   Free disk space, every unused iOS runtime is about 8 GB:
     start-ios-simulator --prune
+  Remove iOS 26.4 and every simulator on it, by picking from a list or by version:
+    start-ios-simulator --remove-runtime
+    start-ios-simulator --remove-runtime 26.4
 
 Other
   --check            Only show what is set up and what is missing, exits with 1 when something is missing
@@ -82,11 +90,12 @@ Other
 `;
 
 const IOS = /^\d+(\.\d+)?$/;
+const OPTIONAL_VALUE = ["--create", "--delete", "--remove-runtime"];
 export const NAME = /^[\w.{}-]+$/;
 
 export function parseOptions(argv: string[]): Options {
-  // A --create or --delete without a name (last, or before another option) starts the questions, parseArgs wants a value for it
-  const rest = argv.map((arg, i, all) => ((arg === "--create" || arg === "--delete") && (all[i + 1] === undefined || all[i + 1]!.startsWith("-")) ? `${arg}=` : arg));
+  // A --create, --delete or --remove-runtime without a value (last, or before another option) starts the questions, parseArgs wants a value for it
+  const rest = argv.map((arg, i, all) => (OPTIONAL_VALUE.includes(arg) && (all[i + 1] === undefined || all[i + 1]!.startsWith("-")) ? `${arg}=` : arg));
 
   let parsed;
   try {
@@ -106,6 +115,7 @@ export function parseOptions(argv: string[]): Options {
         create: { type: "string", multiple: true },
         delete: { type: "string", multiple: true },
         prune: { type: "boolean" },
+        "remove-runtime": { type: "string", multiple: true },
         device: { type: "string" },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },
@@ -127,6 +137,14 @@ export function parseOptions(argv: string[]): Options {
   if (del.includes("") && del.length > 1) throw new UsageError("Use --delete on its own to pick the simulators from a list, or give every --delete a name.");
   if (del.length > 0 && (positionals[0] || create.length > 0)) throw new UsageError("--delete removes simulators, it cannot be combined with --create or a simulator to start.");
   if (values.prune && (positionals[0] || create.length > 0 || del.length > 0)) throw new UsageError("--prune cleans up, it cannot be combined with --create, --delete or a simulator to start.");
+  const removeRuntime = values["remove-runtime"] ?? [];
+  if (removeRuntime.includes("") && removeRuntime.length > 1) throw new UsageError("Use --remove-runtime on its own to pick the runtimes from a list, or give every --remove-runtime a version.");
+  for (const version of removeRuntime.filter(Boolean)) {
+    if (!IOS.test(version)) throw new UsageError(`"${version}" is not an iOS version, use for example --remove-runtime 26.4`);
+  }
+  if (removeRuntime.length > 0 && (positionals[0] || create.length > 0 || del.length > 0 || values.prune)) {
+    throw new UsageError("--remove-runtime removes iOS runtimes, it cannot be combined with --create, --delete, --prune or a simulator to start.");
+  }
   if (positionals[0] && create.length > 0) throw new UsageError("--create sets up simulators, it does not start one. Start them afterwards with their name.");
   if (values.device && create.length === 0) throw new UsageError("--device is for the simulators you create, add --create <name>.");
 
@@ -143,6 +161,7 @@ export function parseOptions(argv: string[]): Options {
     create,
     delete: del,
     prune: values.prune ?? false,
+    removeRuntime,
     device: values.device,
     help: values.help ?? false,
     version: values.version ?? false,
