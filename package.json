@@ -41,16 +41,16 @@
   },
   "homepage": "https://github.com/wswebcreation/start-ios-simulator#readme",
   "dependencies": {
-    "@inquirer/prompts": "^8.8.1"
+    "@inquirer/prompts": "^10.0.3"
   },
   "files": [
     "dist"
   ],
   "engines": {
-    "node": ">=24"
+    "node": ">=24.15.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "typescript": "^7.0.2"
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }
