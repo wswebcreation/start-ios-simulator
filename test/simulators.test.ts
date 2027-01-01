@@ -146,6 +146,18 @@ test("Device Hub itself is the last resort, and a failure is reported", () => {
   assert.equal(s.openSimulatorApp("U"), false);
 });
 
+test("in Device Hub the simulator is selected in its window, and without Device Hub it gets a window of its own", () => {
+  assert.equal(s.openSimulatorApp("U", "hub"), true);
+  assert.deepEqual(runFile.mock.calls.map((c) => c.arguments), [["open", ["devices://manage/select?id=U"]]]);
+
+  runFile.mock.resetCalls();
+  runFile.mock.mockImplementation((_file, args = []) => result("", args[0]!.startsWith("devices://") ? 1 : 0));
+  assert.equal(s.openSimulatorApp("U", "hub"), true);
+  assert.deepEqual(runFile.mock.calls[1]!.arguments, ["open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", "U"]]);
+
+  assert.deepEqual([s.hasDeviceHub("27.3"), s.hasDeviceHub("26.4"), s.hasDeviceHub(undefined)], [true, false, false]);
+});
+
 const finished = (value: number) => result(`com.apple.springboard.finishedstartup ${value}`);
 const noSleep = { sleep: async () => {} };
 

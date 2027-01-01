@@ -3,6 +3,7 @@ export const INTRO = ["Start an iOS simulator from your terminal.", "No iOS runt
 
 export const COMMANDS: [command: string, what: string][] = [
   ["start-ios-simulator [simulator]", "Pick a simulator, or start one by name"],
+  ["start-ios-simulator --running", "See which simulators run, show them or shut them down"],
   ["start-ios-simulator --check", "See what is set up and what is missing"],
   ["start-ios-simulator --setup", "Install what is missing"],
   ["start-ios-simulator --create [name]", "Create a simulator, see --help"],

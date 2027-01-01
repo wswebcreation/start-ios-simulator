@@ -1,11 +1,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { WINDOWS, type Window } from "./args.ts";
 
 /** What we remember between runs. */
 export interface Config {
   /** The UDID of the simulator that was started last, the name alone is not unique (every iOS version has its own iPhone 17 Pro) */
   lastSimulator?: string;
+  /** Where the simulator was shown last: the default answer the next time */
+  window?: Window;
 }
 
 export function configFile(): string {
@@ -17,8 +20,11 @@ export function readConfig(): Config {
   try {
     const data: unknown = JSON.parse(readFileSync(configFile(), "utf8"));
     if (typeof data !== "object" || data === null) return {};
-    const { lastSimulator } = data as Record<string, unknown>;
-    return typeof lastSimulator === "string" ? { lastSimulator } : {};
+    const { lastSimulator, window } = data as Record<string, unknown>;
+    return {
+      ...(typeof lastSimulator === "string" ? { lastSimulator } : {}),
+      ...(WINDOWS.includes(window as Window) ? { window: window as Window } : {}),
+    };
   } catch {
     return {};
   }

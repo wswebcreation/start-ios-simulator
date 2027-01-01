@@ -1,13 +1,13 @@
 import { checkbox, confirm, input, select } from "@inquirer/prompts";
 import { readFileSync } from "node:fs";
-import { HELP, UsageError, hasStartOptions, parseOptions, type Options } from "./args.ts";
+import { HELP, UsageError, hasStartOptions, parseOptions, type Options, type Window } from "./args.ts";
 import { printAbout, printBanner } from "./banner.ts";
 import { readConfig, writeConfig } from "./config.ts";
 import { type Inspection, inspect } from "./ios/inspect.ts";
 import { findRuntimes, formatSize, orphanedRuntimes, runtimeLabel, runtimesPhrase, simulatorsOf, unusedRuntimes } from "./ios/maintain.ts";
 import { type RuntimeImage, compareVersions, deleteRuntime, keptDownload, listRuntimeImages, runtimeId } from "./ios/runtimes.ts";
 import { askedTarget, defaultTarget, namedTarget, planIos } from "./ios/setup.ts";
-import { type Simulator, bootSimulator, deleteSimulator, deleteUnavailableSimulators, eraseSimulator, findSimulator, label, matchesIos, openSimulatorApp, shutdownSimulator, simulatorUsage, waitForBoot } from "./ios/simulators.ts";
+import { type Simulator, bootSimulator, deleteSimulator, deleteUnavailableSimulators, eraseSimulator, findSimulator, hasDeviceHub, label, matchesIos, openSimulatorApp, shutdownSimulator, simulatorUsage, waitForBoot } from "./ios/simulators.ts";
 import { blocking, runPlan, showPlan, type Step } from "./plan.ts";
 import { askNewSimulators, type NewSimulator } from "./wizard.ts";
 import { IS_MAC, type RunResult } from "./shell.ts";
@@ -93,6 +93,8 @@ async function run(opts: Options, deps: Deps): Promise<number> {
   deps.printAbout();
 
   let state = await busy(deps, lookingText(opts), deps.inspect);
+  if (opts.running) return running(opts, state, deps);
+  if (opts.stop.length > 0) return stop(opts, state, deps);
   if (opts.delete.length > 0) return deleteSimulators(opts, state, deps);
   if (opts.prune) return prune(opts, state, deps);
   if (opts.removeRuntime.length > 0) return removeRuntimes(opts, state, deps);
@@ -171,16 +173,22 @@ async function start(opts: Options, state: Inspection, deps: Deps): Promise<numb
 
   // Asking is for people who type no options and no name, anyone else knows what they want
   const ask = deps.interactive && !opts.yes && !opts.simulator && !hasStartOptions(opts);
-  const chosen = ask ? await askOptions(deps) : { erase: false, headless: false };
-  const erase = opts.erase || chosen.erase;
-  const headless = opts.headless || chosen.headless;
+  const hub = hasDeviceHub(state.xcode?.version);
+  const chosen = ask ? await askOptions(deps, hub, config.window) : null;
+  const erase = opts.erase || (chosen?.erase ?? false);
+  let where: Window = opts.window ?? chosen?.window ?? "own";
+  if (where === "hub" && !hub) {
+    info("Device Hub comes with Xcode 27, on this Xcode the simulator opens in a window of its own.");
+    where = "own";
+  }
 
-  deps.writeConfig({ lastSimulator: sim.udid });
+  // What was answered is the default answer the next time, an option on the command line is for this run only
+  deps.writeConfig({ lastSimulator: sim.udid, ...(chosen ? { window: chosen.window } : {}) });
 
   const name = label(sim);
   if (sim.booted && !erase) {
     ok(`${name} is already running`);
-    if (!headless) show(sim, deps);
+    show(sim, where, deps);
     return EXIT.ok;
   }
 
@@ -198,7 +206,7 @@ async function start(opts: Options, state: Inspection, deps: Deps): Promise<numb
     const boot = deps.bootSimulator(sim.udid);
     if (!boot.ok) throw new Error(`Booting ${name} failed: ${boot.output}`);
     // The window opens right away, so you see the simulator come up
-    if (!headless) show(sim, deps);
+    show(sim, where, deps);
     if (!opts.wait) {
       info("Started, it is still booting.");
       return EXIT.ok;
@@ -219,9 +227,10 @@ async function start(opts: Options, state: Inspection, deps: Deps): Promise<numb
   }
 }
 
-/** Open the app that shows the simulator. Not being able to is no reason to stop, the simulator runs. */
-function show(sim: Simulator, deps: Deps): void {
-  if (!deps.openSimulatorApp(sim.udid)) warn("Could not open the Simulator app (or Device Hub). The simulator is running, open it yourself.");
+/** Open the app that shows the simulator, unless it runs without a window. Not being able to is no reason to stop, the simulator runs. */
+function show(sim: Simulator, where: Window, deps: Deps): void {
+  if (where === "none") return;
+  if (!deps.openSimulatorApp(sim.udid, where)) warn("Could not open the Simulator app (or Device Hub). The simulator is running, open it yourself.");
 }
 
 function assertOk(result: { output: string; exitCode: number }, message: string): void {
@@ -261,17 +270,136 @@ async function pickSimulator(opts: Options, all: Simulator[], last: string | und
   return sims.find((s) => s.udid === udid) ?? null;
 }
 
-const choiceName = (sim: Simulator, last: boolean) => `${sim.name} ${dim(`iOS ${sim.version}`)}${sim.booted ? ` ${dim("(running)")}` : ""}${last ? ` ${dim("(last used)")}` : ""}`;
+const choiceName = (sim: Simulator, last: boolean, state = true) => `${sim.name} ${dim(`iOS ${sim.version}`)}${state && sim.booted ? ` ${dim("(running)")}` : ""}${last ? ` ${dim("(last used)")}` : ""}`;
 
-async function askOptions(deps: Deps) {
-  const picked = await deps.checkbox({
-    message: "Start options (space to select, enter to continue)",
+/** The places a simulator can be shown, as the choices of a question. Device Hub is only offered when this Xcode has it. */
+const windowChoices = (hub: boolean): { value: Window; name: string }[] => [
+  { value: "own", name: "In a window of its own" },
+  ...(hub ? [{ value: "hub" as const, name: `In Device Hub ${dim("(one window, next to your other devices)")}` }] : []),
+  { value: "none", name: `Nowhere ${dim("(headless: it runs without a window, enough for Appium)")}` },
+];
+
+/** Two questions where enter is the usual answer: where the simulator is shown (like the last time) and whether it starts empty. */
+async function askOptions(deps: Deps, hub: boolean, last: Window | undefined): Promise<{ window: Window; erase: boolean }> {
+  const choices = windowChoices(hub);
+  const window = (await deps.select({
+    message: "Where do you want to see it?",
+    choices,
+    default: choices.some((c) => c.value === last) ? last : "own",
+  })) as Window;
+  const erase = await deps.confirm({ message: "Erase all content and settings first?", default: false });
+  return { window, erase };
+}
+
+/** --running: which simulators run. In a terminal you can then show them (again) or shut them down. */
+async function running(opts: Options, state: Inspection, deps: Deps): Promise<number> {
+  const sims = state.simulators.filter((s) => s.booted);
+  if (sims.length === 0) {
+    console.log("No simulator is running.");
+    return EXIT.ok;
+  }
+  const many = sims.length > 1;
+  ok(many ? `${sims.length} simulators are running` : "1 simulator is running");
+  for (const sim of sims) info(`- ${label(sim)} (UDID: ${sim.udid})`);
+  if (!deps.interactive || opts.yes || opts.check || opts.dryRun) return EXIT.ok;
+
+  const hub = hasDeviceHub(state.xcode?.version);
+  const action = await deps.select({
+    message: many ? "What do you want to do with them?" : "What do you want to do with it?",
     choices: [
-      { value: "erase", name: "Erase all content and settings" },
-      { value: "headless", name: "Headless (do not open the Simulator app)" },
+      { value: "own", name: many ? "Show them, each in a window of its own" : "Show it in a window of its own" },
+      ...(hub ? [{ value: "hub", name: `Show ${many ? "them" : "it"} in Device Hub ${dim("(one window, next to your other devices)")}` }] : []),
+      { value: "stop", name: many ? "Shut them down" : "Shut it down" },
+      { value: "nothing", name: "Nothing" },
     ],
+    default: "own",
   });
-  return { erase: picked.includes("erase"), headless: picked.includes("headless") };
+  if (action === "nothing") return EXIT.ok;
+
+  let picked = sims;
+  if (many) {
+    const udids = await deps.checkbox({
+      message: `Which simulators do you want to ${action === "stop" ? "shut down" : "show"}? (space to select, enter to continue)`,
+      choices: sims.map((s) => ({ value: s.udid, name: choiceName(s, false, false), checked: true })),
+    });
+    picked = sims.filter((s) => udids.includes(s.udid));
+    if (picked.length === 0) {
+      console.log("Nothing done.");
+      return EXIT.ok;
+    }
+  }
+
+  if (action === "stop") return shutDown(picked, deps);
+  let shown = true;
+  for (const sim of picked) {
+    if (deps.openSimulatorApp(sim.udid, action as "own" | "hub")) {
+      ok(`${label(sim)} is shown ${action === "hub" ? "in Device Hub" : "in a window of its own"}`);
+    } else {
+      fail(`Could not open ${action === "hub" ? "Device Hub" : "the Simulator app (or Device Hub)"} for ${label(sim)}`);
+      shown = false;
+    }
+  }
+  return shown ? EXIT.ok : EXIT.failed;
+}
+
+/** --stop: shut down the named simulators, or without a name the ones that run. Only in a terminal with more than one running there is something to ask. */
+async function stop(opts: Options, state: Inspection, deps: Deps): Promise<number> {
+  const booted = state.simulators.filter((s) => s.booted);
+  let sims: Simulator[] = [];
+  if (opts.stop[0] === "") {
+    if (booted.length === 0) {
+      console.log("No simulator is running.");
+      return EXIT.ok;
+    }
+    sims = booted;
+    if (booted.length > 1 && deps.interactive && !opts.yes && !opts.dryRun && !opts.check) {
+      const udids = await deps.checkbox({
+        message: "Which simulators do you want to shut down? (space to select, enter to continue)",
+        choices: booted.map((s) => ({ value: s.udid, name: choiceName(s, false, false), checked: true })),
+      });
+      sims = booted.filter((s) => udids.includes(s.udid));
+      if (sims.length === 0) {
+        console.log("Nothing shut down.");
+        return EXIT.ok;
+      }
+    }
+  } else {
+    const found = new Map<string, Simulator>();
+    for (const name of opts.stop) {
+      const lookup = findSimulator(state.simulators, name, opts.ios);
+      if ("error" in lookup) {
+        fail(lookup.error);
+        return EXIT.failed;
+      }
+      found.set(lookup.simulator.udid, lookup.simulator);
+    }
+    for (const sim of found.values()) {
+      if (sim.booted) sims.push(sim);
+      else info(`${label(sim)} is not running`);
+    }
+  }
+
+  if (opts.check || opts.dryRun) {
+    for (const sim of sims) info(`would shut down ${label(sim)}`);
+    return EXIT.ok;
+  }
+  return shutDown(sims, deps);
+}
+
+/** Shut these simulators down, and say how it went. */
+function shutDown(sims: Simulator[], deps: Deps): number {
+  let exit: number = EXIT.ok;
+  for (const sim of sims) {
+    const { output, exitCode } = deps.shutdownSimulator(sim.udid);
+    if (exitCode === 0) {
+      ok(`${label(sim)} is shut down`);
+    } else {
+      fail(`Shutting down ${label(sim)} failed`);
+      info(output);
+      exit = EXIT.failed;
+    }
+  }
+  return exit;
 }
 
 /** Show a spinner with what we are doing while we wait for something, and take it away when it is done. */
@@ -286,7 +414,7 @@ async function busy<T>(deps: Deps, text: string, work: () => Promise<T>): Promis
 
 /** What we say while we look at the machine, depending on what was asked. */
 const lookingText = (opts: Options) =>
-  opts.delete.length > 0 ? "Looking up your simulators..." : opts.prune || opts.removeRuntime.length > 0 ? "Checking your iOS runtimes..." : opts.check ? "Checking what is set up..." : "Checking your setup...";
+  opts.delete.length > 0 || opts.running || opts.stop.length > 0 ? "Looking up your simulators..." : opts.prune || opts.removeRuntime.length > 0 ? "Checking your iOS runtimes..." : opts.check ? "Checking what is set up..." : "Checking your setup...";
 
 /** A bare --create: ask for the version once and the device and name of each simulator, and go on as if the version was given on the command line. */
 async function askForSimulators(opts: Options, state: Inspection, deps: Deps): Promise<{ opts: Options; asked: NewSimulator[] }> {

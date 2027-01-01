@@ -58,7 +58,8 @@ function fakeDeps(overrides: Partial<Deps> = {}): Partial<Deps> {
     writeConfig: spy("writeConfig", () => {}),
     select: spy("select", async (options: { default?: string; choices: { value: string }[] }) => options.default ?? options.choices[0]!.value),
     checkbox: spy("checkbox", async () => [] as string[]),
-    confirm: spy("confirm", async () => true),
+    // Yes to everything, except to starting with an empty simulator
+    confirm: spy("confirm", async (options: { message: string }) => !options.message.startsWith("Erase")),
     input: spy("input", async () => "Typed_Name"),
     interactive: true,
     isMac: true,
@@ -115,17 +116,17 @@ test("a simulator that is picked is booted, shown, and waited for", async () => 
   assert.equal(await main([], fakeDeps()), EXIT.ok);
   const picked = SIMS[0]!;
   assert.deepEqual(calls.bootSimulator!.at(-1), [picked.udid]);
-  assert.deepEqual(calls.openSimulatorApp!.at(-1), [picked.udid]);
+  assert.deepEqual(calls.openSimulatorApp!.at(-1), [picked.udid, "own"]);
   assert.equal(calls.waitForBoot!.length, 1);
   assert.match(text(), /Booting iPhone 18 Pro \(iOS 27\.0\)/);
   assert.match(text(), /✔ iPhone 18 Pro \(iOS 27\.0\) is ready/);
-  assert.deepEqual(calls.writeConfig!.at(-1), [{ lastSimulator: picked.udid }]);
+  assert.deepEqual(calls.writeConfig!.at(-1), [{ lastSimulator: picked.udid, window: "own" }]);
 });
 
 test("the list has the iOS version of every simulator, and the last used one is the default", async () => {
   const last = SIMS[2]!;
   await main([], fakeDeps({ readConfig: () => ({ lastSimulator: last.udid }) }));
-  const options = arg("select") as { choices: { value: string; name: string }[]; default: string };
+  const options = arg("select", 0) as { choices: { value: string; name: string }[]; default: string };
   assert.equal(options.default, last.udid);
   assert.equal(options.choices.length, 4);
   assert.match(options.choices[2]!.name.replace(/\x1b\[[0-9;]*m/g, ""), /^iPhone 17 Pro iOS 26\.4 \(last used\)$/);
@@ -149,7 +150,7 @@ test("a simulator can be named, with its iOS version when the name is not enough
 test("--ios narrows the list, and the only simulator left is used without asking", async () => {
   state = { ...ready, simulators: [sim("iPhone 18 Pro"), sim("iPad Air", "26.4")] };
   assert.equal(await main(["--ios", "26"], fakeDeps()), EXIT.ok);
-  assert.equal(calls.select, undefined);
+  assert.deepEqual(calls.select!.map(([o]) => (o as { message: string }).message), ["Where do you want to see it?"], "the simulator is not asked for");
   assert.match(text(), /Using the only simulator: iPad Air \(iOS 26\.4\)/);
 
   assert.equal(await main(["--ios", "18"], fakeDeps()), EXIT.failed);
@@ -219,17 +220,144 @@ test("a boot that does not finish is reported, and the spinner is gone before it
   assert.match(text(), /did not finish booting/);
 });
 
-test("when you type no options, you are asked for them; the answers count", async () => {
-  await main([], fakeDeps({ checkbox: async () => ["erase", "headless"] }));
+/** Answers the question about the window with `window`, and every other list with its default. */
+const answerWindow = (window: string) =>
+  spy("select", async (o: { message: string; default?: string; choices: { value: string }[] }) => (o.message.startsWith("Where") ? window : (o.default ?? o.choices[0]!.value)));
+const plain = (value: string) => value.replace(/\x1b\[[0-9;]*m/g, "");
+
+test("when you type no options, you are asked where to see the simulator and whether to erase it; the answers count", async () => {
+  await main([], fakeDeps({ select: answerWindow("none"), confirm: async () => true }));
   assert.equal(calls.eraseSimulator!.length, 1);
-  assert.equal(calls.openSimulatorApp, undefined);
+  assert.equal(calls.openSimulatorApp, undefined, "nowhere is headless");
+  assert.equal(calls.bootSimulator!.length, 1);
+  assert.deepEqual(calls.writeConfig!.at(-1), [{ lastSimulator: SIMS[0]!.udid, window: "none" }]);
+});
+
+test("a simulator can be shown in Device Hub instead of in a window of its own, by answer or with --window hub", async () => {
+  await main([], fakeDeps({ select: answerWindow("hub") }));
+  assert.deepEqual(calls.openSimulatorApp!.at(-1), [SIMS[0]!.udid, "hub"]);
+  const question = arg("select") as { choices: { value: string; name: string }[]; default: string };
+  assert.deepEqual(question.choices.map((c) => c.value), ["own", "hub", "none"]);
+  assert.match(plain(question.choices[1]!.name), /^In Device Hub \(one window, next to your other devices\)$/);
+
+  await main(["iPad Air", "--window", "hub"], fakeDeps());
+  assert.deepEqual(calls.openSimulatorApp!.at(-1), [SIMS[3]!.udid, "hub"]);
+  assert.deepEqual(calls.writeConfig!.at(-1), [{ lastSimulator: SIMS[3]!.udid }], "an option is for this run, it is not remembered");
+});
+
+test("the window of the last time is the default answer", async () => {
+  await main([], fakeDeps({ readConfig: () => ({ window: "hub" as const }) }));
+  assert.equal((arg("select") as { default: string }).default, "hub");
+  assert.deepEqual(calls.openSimulatorApp!.at(-1), [SIMS[0]!.udid, "hub"]);
+});
+
+test("an Xcode without Device Hub does not offer it, and --window hub becomes a window of its own", async () => {
+  state = { ...ready, xcode: { version: "26.4", path: "/Xcode/Developer" } };
+  await main([], fakeDeps({ readConfig: () => ({ window: "hub" as const }) }));
+  const question = arg("select") as { choices: { value: string }[]; default: string };
+  assert.deepEqual(question.choices.map((c) => c.value), ["own", "none"]);
+  assert.equal(question.default, "own");
+
+  await main(["iPad Air", "--window", "hub"], fakeDeps());
+  assert.match(text(), /Device Hub comes with Xcode 27/);
+  assert.deepEqual(calls.openSimulatorApp!.at(-1), [SIMS[3]!.udid, "own"]);
 });
 
 test("with a name, an option or --yes nobody is asked", async () => {
   await main(["iPad Air"], fakeDeps());
   await main(["--erase"], fakeDeps());
+  await main(["--window", "own"], fakeDeps());
   await main(["--yes"], fakeDeps());
-  assert.equal(calls.checkbox, undefined);
+  assert.equal(calls.confirm, undefined);
+  assert.ok(calls.select!.every(([o]) => (o as { message: string }).message.startsWith("Which simulator")));
+});
+
+// ─── the simulators that run ────────────────────────────────────────────────
+
+const runningState = (...names: string[]): Inspection => ({ ...ready, simulators: SIMS.map((s) => (names.includes(s.name) && s.version === "27.0" ? { ...s, booted: true } : s)) });
+
+test("--running says when nothing runs, and without a terminal it only lists", async () => {
+  assert.equal(await main(["--running"], fakeDeps()), EXIT.ok);
+  assert.match(text(), /No simulator is running\./);
+  assert.equal(calls.select, undefined);
+
+  output = [];
+  state = runningState("iPhone 18 Pro", "iPhone 17 Pro");
+  assert.equal(await main(["--running"], fakeDeps({ interactive: false })), EXIT.ok);
+  assert.match(text(), /2 simulators are running\n\s+- iPhone 18 Pro \(iOS 27\.0\) \(UDID: UDID-iPhone 18 Pro-27\.0\)\n\s+- iPhone 17 Pro \(iOS 27\.0\)/);
+  assert.equal(calls.select, undefined);
+  assert.equal(calls.bootSimulator, undefined);
+});
+
+test("--running offers to show the one simulator that runs, in a window of its own or in Device Hub", async () => {
+  state = runningState("iPhone 18 Pro");
+  assert.equal(await main(["--running"], fakeDeps()), EXIT.ok);
+  const question = arg("select") as { message: string; choices: { value: string }[] };
+  assert.equal(question.message, "What do you want to do with it?");
+  assert.deepEqual(question.choices.map((c) => c.value), ["own", "hub", "stop", "nothing"]);
+  assert.equal(calls.checkbox, undefined, "with one simulator there is nothing to pick");
+  assert.deepEqual(calls.openSimulatorApp, [[SIMS[0]!.udid, "own"]]);
+  assert.match(text(), /iPhone 18 Pro \(iOS 27\.0\) is shown in a window of its own/);
+
+  assert.equal(await main(["--running"], fakeDeps({ select: async () => "hub" })), EXIT.ok);
+  assert.deepEqual(calls.openSimulatorApp!.at(-1), [SIMS[0]!.udid, "hub"]);
+  assert.equal(await main(["--running"], fakeDeps({ select: async () => "hub", openSimulatorApp: () => false })), EXIT.failed);
+  assert.match(text(), /Could not open Device Hub for iPhone 18 Pro/);
+});
+
+test("--running shuts down the simulators you pick, all of them are selected", async () => {
+  state = runningState("iPhone 18 Pro", "iPhone 17 Pro");
+  const checkbox = spy("checkbox", async () => [SIMS[1]!.udid]);
+  assert.equal(await main(["--running"], fakeDeps({ select: async () => "stop", checkbox })), EXIT.ok);
+  const question = arg("checkbox") as { message: string; choices: { value: string; checked: boolean }[] };
+  assert.match(question.message, /^Which simulators do you want to shut down\?/);
+  assert.deepEqual(question.choices.map((c) => c.checked), [true, true]);
+  assert.deepEqual(calls.shutdownSimulator, [[SIMS[1]!.udid]]);
+  assert.match(text(), /iPhone 17 Pro \(iOS 27\.0\) is shut down/);
+});
+
+test("--running does nothing when you say so, or deselect everything", async () => {
+  state = runningState("iPhone 18 Pro", "iPhone 17 Pro");
+  assert.equal(await main(["--running"], fakeDeps({ select: async () => "nothing" })), EXIT.ok);
+  assert.equal(await main(["--running"], fakeDeps({ select: async () => "stop" })), EXIT.ok);
+  assert.match(text(), /Nothing done\./);
+  assert.equal(calls.shutdownSimulator, undefined);
+  assert.equal(calls.openSimulatorApp, undefined);
+});
+
+test("--stop shuts down a simulator by name, and says so when it does not run or cannot be shut down", async () => {
+  state = runningState("iPhone 18 Pro");
+  assert.equal(await main(["--stop", "iPhone 18 Pro", "--stop", "iPad Air"], fakeDeps()), EXIT.ok);
+  assert.deepEqual(calls.shutdownSimulator, [[SIMS[0]!.udid]]);
+  assert.match(text(), /iPad Air \(iOS 26\.4\) is not running/);
+  assert.equal(calls.confirm, undefined);
+
+  assert.equal(await main(["--stop", "Nope"], fakeDeps()), EXIT.failed);
+  assert.equal(await main(["--stop", "iPhone 18 Pro"], fakeDeps({ shutdownSimulator: () => ({ output: "Unable to shutdown", exitCode: 1 }) })), EXIT.failed);
+  assert.match(text(), /Shutting down iPhone 18 Pro \(iOS 27\.0\) failed\n\s+Unable to shutdown/);
+});
+
+test("--stop without a name shuts down what runs: you pick in a terminal, everything with --yes or without a terminal", async () => {
+  assert.equal(await main(["--stop"], fakeDeps()), EXIT.ok);
+  assert.match(text(), /No simulator is running\./);
+
+  state = runningState("iPhone 18 Pro", "iPhone 17 Pro");
+  const checkbox = spy("checkbox", async () => [SIMS[0]!.udid]);
+  assert.equal(await main(["--stop"], fakeDeps({ checkbox })), EXIT.ok);
+  assert.deepEqual(calls.shutdownSimulator, [[SIMS[0]!.udid]]);
+
+  assert.equal(await main(["--stop", "--yes"], fakeDeps({ checkbox })), EXIT.ok);
+  assert.equal(await main(["--stop"], fakeDeps({ checkbox, interactive: false })), EXIT.ok);
+  assert.equal(calls.checkbox!.length, 1, "asked once, in the terminal");
+  assert.equal(calls.shutdownSimulator!.length, 5);
+
+  assert.equal(await main(["--stop", "--dry-run"], fakeDeps()), EXIT.ok);
+  assert.match(text(), /would shut down iPhone 18 Pro \(iOS 27\.0\)/);
+  assert.equal(calls.shutdownSimulator!.length, 5);
+
+  state = runningState("iPhone 18 Pro");
+  assert.equal(await main(["--stop"], fakeDeps()), EXIT.ok);
+  assert.equal(calls.checkbox!.length, 1, "with one simulator there is nothing to pick");
 });
 
 // ─── checking and setting up ────────────────────────────────────────────────
@@ -605,7 +733,9 @@ test("while we look at the machine a spinner says what we are doing, depending o
   await main(["--prune", "--dry-run"], deps);
   await main(["--remove-runtime", "27.0", "--dry-run"], deps);
   await main(["--setup"], deps);
-  assert.deepEqual(texts, ["Checking your setup...", "Checking what is set up...", "Looking up your simulators...", "Checking your iOS runtimes...", "Checking your iOS runtimes...", "Checking your setup..."]);
+  await main(["--running"], deps);
+  await main(["--stop"], deps);
+  assert.deepEqual(texts, ["Checking your setup...", "Checking what is set up...", "Looking up your simulators...", "Checking your iOS runtimes...", "Checking your iOS runtimes...", "Checking your setup...", "Looking up your simulators...", "Looking up your simulators..."]);
 
   texts.length = 0;
   state = { ...ready, simulators: [] };

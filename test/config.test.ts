@@ -37,6 +37,14 @@ test("what is written is read back, and a key set to undefined is forgotten", ()
   assert.equal(JSON.parse(readFileSync(configFile(), "utf8")).lastSimulator, undefined);
 });
 
+test("the window of the last time is remembered next to the simulator, and only when it is one we know", () => {
+  writeConfig({ lastSimulator: "ABC-123" });
+  writeConfig({ window: "hub" });
+  assert.deepEqual(readConfig(), { lastSimulator: "ABC-123", window: "hub" });
+  writeFileSync(configFile(), '{"lastSimulator": "ABC-123", "window": "left"}');
+  assert.deepEqual(readConfig(), { lastSimulator: "ABC-123" });
+});
+
 test("a broken or unexpected file is the same as an empty one", () => {
   mkdirSync(dirname(configFile()), { recursive: true });
   for (const content of ["{not json", "42", "null", '{"lastSimulator": 5, "other": 1}']) {

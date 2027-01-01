@@ -7,6 +7,9 @@ test("without arguments everything is off, and we wait for the boot", () => {
     simulator: undefined,
     erase: false,
     headless: false,
+    window: undefined,
+    running: false,
+    stop: [],
     wait: true,
     setup: undefined,
     check: false,
@@ -101,10 +104,30 @@ test("any option about how to start means we do not ask", () => {
   assert.equal(hasStartOptions(parseOptions([])), false);
   assert.equal(hasStartOptions(parseOptions(["--erase"])), true);
   assert.equal(hasStartOptions(parseOptions(["--headless"])), true);
+  assert.equal(hasStartOptions(parseOptions(["--window", "own"])), true);
+});
+
+test("--window says where the simulator is shown, and --headless is --window none", () => {
+  assert.equal(parseOptions(["--window", "hub"]).window, "hub");
+  assert.deepEqual([parseOptions(["--headless"]).window, parseOptions(["--window", "none"]).headless], ["none", true]);
+  assert.equal(parseOptions(["--headless", "--window", "none"]).window, "none");
+  assert.throws(() => parseOptions(["--window", "left"]), /"left" is not a place for the window/);
+  assert.throws(() => parseOptions(["--headless", "--window", "hub"]), /cannot be combined with --window hub/);
+});
+
+test("--running and --stop stand on their own, and --stop takes names or none", () => {
+  assert.equal(parseOptions(["--running"]).running, true);
+  assert.deepEqual(parseOptions(["--stop"]).stop, [""]);
+  assert.deepEqual(parseOptions(["--stop", "A", "--stop", "B", "--yes"]).stop, ["A", "B"]);
+  assert.throws(() => parseOptions(["--stop", "--stop", "A"]), /give every --stop a name/);
+  assert.throws(() => parseOptions(["--stop", "--running"]), /--stop shuts simulators down/);
+  assert.throws(() => parseOptions(["A", "--stop", "B"]), /--stop shuts simulators down/);
+  assert.throws(() => parseOptions(["--running", "--delete", "A"]), /--running shows the running simulators/);
+  assert.throws(() => parseOptions(["--running", "iPad Air"]), /--running shows the running simulators/);
 });
 
 test("the help lists every option", () => {
-  for (const flag of ["--erase", "--headless", "--no-wait", "--ios", "--setup", "--no-setup", "--create", "--delete", "--prune", "--remove-runtime", "--device", "--dry-run", "--check", "--yes", "--help", "--version"]) {
+  for (const flag of ["--erase", "--window", "--headless", "--running", "--stop", "--no-wait", "--ios", "--setup", "--no-setup", "--create", "--delete", "--prune", "--remove-runtime", "--device", "--dry-run", "--check", "--yes", "--help", "--version"]) {
     assert.ok(HELP.includes(flag), flag);
   }
 });

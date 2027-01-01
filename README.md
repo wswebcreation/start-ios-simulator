@@ -7,7 +7,7 @@ npm install -g start-ios-simulator
 start-ios-simulator
 ```
 
-Requires Node.js 24 or newer and a Mac with [Xcode](https://apps.apple.com/app/xcode/id497799835), the iOS Simulator is a part of it.
+Requires Node.js 24.15 or newer and a Mac with [Xcode](https://apps.apple.com/app/xcode/id497799835), the iOS Simulator is a part of it.
 
 ## What can it do?
 
@@ -15,6 +15,8 @@ Requires Node.js 24 or newer and a Mac with [Xcode](https://apps.apple.com/app/x
 | --- | --- |
 | `start-ios-simulator` | Pick a simulator from the list, and start it |
 | `start-ios-simulator "iPhone 17 Pro"` | Start a simulator by name (or by UDID) |
+| `start-ios-simulator --running` | See which simulators are running, and show them or shut them down, see [below](#the-simulators-that-are-running) |
+| `start-ios-simulator --stop` | Shut down the running simulators, or one by name |
 | `start-ios-simulator --check` | See what is set up and what is missing, and which simulators exist |
 | `start-ios-simulator --setup` | Install what is missing |
 | `start-ios-simulator --create` | Create a simulator, pick the iOS version, device and name from a list |
@@ -22,7 +24,47 @@ Requires Node.js 24 or newer and a Mac with [Xcode](https://apps.apple.com/app/x
 | `start-ios-simulator --prune` | Remove iOS runtimes no simulator uses, see [below](#freeing-disk-space) |
 | `start-ios-simulator --remove-runtime` | Remove an iOS runtime and the simulators on it, see [below](#removing-an-ios-version) |
 
-Every simulator opens in a window of its own (on Xcode 27 and newer too, where the Simulator app has been replaced by Device Hub). It waits until the simulator has booted, remembers the one you used last, and leaves the simulator running when the command ends. A simulator that is running already is not restarted.
+It waits until the simulator has booted, remembers the one you used last, and leaves the simulator running when the command ends. A simulator that is running already is not restarted.
+
+### Where you see the simulator
+
+When you pick a simulator from the list, you are asked where you want to see it. Your answer is the default the next time, so it is one enter.
+
+```
+? Which simulator do you want to start? iPhone 18 Pro iOS 27.0
+? Where do you want to see it?
+❯ In a window of its own
+  In Device Hub (one window, next to your other devices)
+  Nowhere (headless: it runs without a window, enough for Appium)
+? Erase all content and settings first? (y/N)
+```
+
+With a name you are not asked, then `--window` says where:
+
+| Option | Where |
+| --- | --- |
+| `--window own` | In a window of its own, one per simulator. This is the default |
+| `--window hub` | In the window of Device Hub, selected in the list next to your other simulators and devices |
+| `--window none` or `--headless` | Nowhere, the simulator runs without a window |
+
+Device Hub came with Xcode 27 and replaced the Simulator app. On an older Xcode every simulator has a window of its own, so Device Hub is not offered there. A simulator that runs without a window can be shown later with `--running`.
+
+### The simulators that are running
+
+```
+start-ios-simulator --running
+```
+
+Lists the simulators that are running, with their UDID. In a terminal you are then asked what to do: show them in a window of their own, show them in Device Hub, shut them down, or nothing. When more than one is running you select which ones, all of them are selected.
+
+To shut simulators down without questions, for example in a script:
+
+```
+start-ios-simulator --stop Test_1_iOS_27_0
+start-ios-simulator --stop --yes
+```
+
+`--stop` with a name (or UDID) shuts down that simulator, repeat it for more. Without a name it is about every running simulator: in a terminal you select which ones when there is more than one, with `--yes` or without a terminal all of them are shut down. `--dry-run` only shows what would be shut down.
 
 ### Pick the version, device and name from a list
 
@@ -96,9 +138,16 @@ Xcode itself only comes from the App Store, so that one you install yourself.
 ```
 Start options
   --erase            Delete all content and settings of the simulator before starting
-  --headless         Do not open the Simulator app, the simulator runs without a window
+  --window <where>   Where you see the simulator: own (a window of its own, the default), hub (in Device Hub,
+                     next to your other devices) or none (no window at all)
+  --headless         The same as --window none, the simulator runs without a window
   --no-wait          Start the simulator and return, without waiting for it to boot
   --ios <version>    Only the simulators of this iOS version, like 26 or 27.0
+
+Running simulators
+  --running          Show which simulators are running. In a terminal you can then show them or shut them down
+  --stop [name]      Shut down the simulator with this name (or UDID), repeat it for more.
+                     Without a name you pick from the running simulators, with --yes all of them are shut down
 
 Setup
   --setup            Show the setup plan, also when nothing is missing
@@ -122,7 +171,7 @@ Other
   -v, --version      Show the version
 ```
 
-Your last simulator is saved in `~/.config/start-ios-simulator/config.json`.
+Your last simulator and where you saw it are saved in `~/.config/start-ios-simulator/config.json`.
 
 ## Use it from code
 

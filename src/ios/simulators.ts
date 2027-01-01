@@ -119,12 +119,18 @@ export function deviceHubApp(): string | null {
   return developerDir ? join(developerDir, "..", "Applications", "DeviceHub.app") : null;
 }
 
+/** Device Hub came with Xcode 27. Before that there is only the Simulator app, where every simulator has a window of its own. */
+export const hasDeviceHub = (xcodeVersion: string | undefined | null) => Number.parseInt(xcodeVersion ?? "", 10) >= 27;
+
 /**
- * Show the simulator in a window of its own. The Simulator app does that, with the simulator in front. Without it
+ * Show the simulator. "own" is a window of its own: the Simulator app does that, with the simulator in front. Without it
  * (Xcode 27 and newer) the devices:// link of Device Hub opens that simulator in a window of its own too, one per
- * simulator. Device Hub itself is the last resort. False when none of them could be opened.
+ * simulator. "hub" is the window of Device Hub itself, with the simulator selected in the list next to your other
+ * devices. Without Device Hub that becomes a window of its own. Device Hub itself is the last resort.
+ * False when none of them could be opened.
  */
-export function openSimulatorApp(udid: string): boolean {
+export function openSimulatorApp(udid: string, where: "own" | "hub" = "own"): boolean {
+  if (where === "hub" && runFile("open", [`devices://manage/select?id=${udid}`]).exitCode === 0) return true;
   if (runFile("open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", udid]).exitCode === 0) return true;
   if (runFile("open", [`devices://device/open?id=${udid}`]).exitCode === 0) return true;
   const hub = deviceHubApp();
